@@ -185,7 +185,16 @@ impl MySqlTableSchema {
             schema_name: self.schema_name,
             name: self.name,
             columns,
-            keys: self.keys,
+            // A key over an excluded column cannot be enforced on the remaining columns.
+            keys: self
+                .keys
+                .into_iter()
+                .filter(|key| {
+                    exclude_columns.map_or(true, |excluded| {
+                        !key.columns.iter().any(|c| excluded.contains(c.as_str()))
+                    })
+                })
+                .collect(),
         })
     }
 }
