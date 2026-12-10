@@ -111,7 +111,7 @@ fn sign_url(url: &mut Url, region: &Region, credentials: Credentials) -> Result<
         std::iter::empty(),
         SignableBody::Bytes(&[]),
     )
-    .expect("signable request");
+    .context("failed to build signable request")?;
 
     let sign_output =
         sign(signable_request, &signing_params.into()).context("failed to build sign request")?;
@@ -140,4 +140,19 @@ fn get_expiration_time_ms(signed_url: &Url) -> Result<i64, anyhow::Error> {
 
 fn base64_encode(signed_url: Url) -> String {
     BASE64_URL_SAFE_NO_PAD.encode(signed_url.as_str().as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[mz_ore::test]
+    fn sign_url_rejects_region_invalid_in_uri() {
+        let region = Region::new("{bad-region}");
+        let endpoint_url = format!("https://kafka.{}.amazonaws.com", region);
+        let mut url = build_url(&endpoint_url).expect("url parses");
+        let credentials = Credentials::new("akid", "secret", None, None, "test");
+        let err = sign_url(&mut url, &region, credentials).expect_err("signing must fail");
+        assert!(format!("{err:#}").contains("signable request"), "{err:#}");
+    }
 }
