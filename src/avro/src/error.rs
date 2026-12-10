@@ -148,7 +148,9 @@ impl DecodeError {
             DecodeError::IntConversionError => write!(f, "Integer conversion failed"),
             DecodeError::BadJson { category, bytes } => {
                 write!(f, "Json decoding failed: {:?}", category)?;
-                write!(f, " (got {})", String::from_utf8_lossy(bytes))
+                // NUL would end the message early in the PostgreSQL wire protocol.
+                let got = String::from_utf8_lossy(bytes).replace('\0', "NULL");
+                write!(f, " (got {})", got)
             }
             DecodeError::BadUuid(inner) => write!(f, "UUID decoding failed: {}", inner),
             DecodeError::MismatchedBlockHeader { expected, actual } => write!(
@@ -235,3 +237,19 @@ impl Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod tests {
+    use super::DecodeError;
+
+    #[mz_ore::test]
+    fn bad_json_display_has_no_nul() {
+        let err = DecodeError::BadJson {
+            category: serde_json::error::Category::Syntax,
+            bytes: b"x\0y".to_vec(),
+        };
+        let text = err.to_string();
+        assert!(!text.contains('\0'), "{text:?}");
+        assert!(text.contains("xNULLy"), "{text:?}");
+    }
+}
