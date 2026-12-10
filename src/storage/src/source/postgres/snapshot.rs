@@ -948,9 +948,24 @@ async fn snapshot_output(
         ),
         None => sql!("WHERE ctid >= '({},0)'::tid", ctid_range.start_block),
     };
+    // An ordinary table must not contribute the rows of its inheritance children, which the
+    // replication stream attributes to the children. A partitioned table holds no rows of its own.
+    let relkind = simple_query_opt(
+        client,
+        sql!(
+            "SELECT relkind FROM pg_class WHERE oid = {}",
+            Sql::from(oid)
+        ),
+    )
+    .await?;
+    let only = match relkind.as_ref().and_then(|row| row.get("relkind")) {
+        Some("r") => sql!("ONLY"),
+        _ => sql!(""),
+    };
     let query = sql!(
-        "COPY (SELECT {} FROM {}.{} {}) TO STDOUT (FORMAT TEXT, DELIMITER '\t')",
+        "COPY (SELECT {} FROM {} {}.{} {}) TO STDOUT (FORMAT TEXT, DELIMITER '\t')",
         column_list,
+        only,
         namespace,
         table,
         ctid_filter
