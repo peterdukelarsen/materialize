@@ -39,7 +39,7 @@ use mz_repr::{Datum, RelationDesc, Row, RowPacker, SharedRow, SqlScalarType};
 use ordered_float::OrderedFloat;
 use uuid::Uuid;
 
-use crate::mask_nulls;
+use crate::try_mask_nulls;
 
 /// Type that can read out of an [`arrow::array::StructArray`] and into a [`Row`], given a
 /// [`RelationDesc`].
@@ -423,7 +423,7 @@ fn scalar_type_and_array_to_reader(
                 let inner_array = record_array
                     .column_by_name(name)
                     .ok_or_else(|| anyhow::anyhow!("missing name '{name}'"))?;
-                let inner_array = mask_nulls(inner_array, null_mask);
+                let inner_array = try_mask_nulls(inner_array, null_mask).context(name.clone())?;
                 let inner_decoder = scalar_type_and_array_to_reader(&typ.scalar_type, inner_array)
                     .context(name.clone())?;
 
@@ -447,7 +447,12 @@ fn scalar_type_and_array_to_reader(
                 .keys()
                 .as_any()
                 .downcast_ref::<StringArray>()
-                .expect("map keys should be Utf8 strings")
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unsupported map key type {:?}, expected Utf8",
+                        map_array.key_type()
+                    )
+                })?
                 .clone();
             let values_reader =
                 scalar_type_and_array_to_reader(value_type, Arc::clone(map_array.values()))
@@ -484,9 +489,16 @@ fn scalar_type_and_array_to_reader(
                 scalar_type_and_array_to_reader(element_type, Arc::clone(upper_array))
                     .context("range upper")?;
 
-            let empty = downcast_array::<BooleanArray>(Arc::clone(empty_array));
-            let lower_inclusive = downcast_array::<BooleanArray>(Arc::clone(lower_inclusive_array));
-            let upper_inclusive = downcast_array::<BooleanArray>(Arc::clone(upper_inclusive_array));
+            let flag = |name: &str, array: &Arc<dyn Array>| {
+                array
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("range struct field '{name}' is not boolean"))
+            };
+            let empty = flag("empty", empty_array)?;
+            let lower_inclusive = flag("lower_inclusive", lower_inclusive_array)?;
+            let upper_inclusive = flag("upper_inclusive", upper_inclusive_array)?;
 
             let lower_nulls = lower_array.nulls().cloned();
             let upper_nulls = upper_array.nulls().cloned();
@@ -1213,6 +1225,69 @@ mod tests {
     use mz_ore::collections::CollectionExt;
 
     use super::*;
+
+    #[mz_ore::test]
+    fn map_with_integer_keys_is_an_error() {
+        use arrow::array::{Int32Builder, MapBuilder, StringBuilder};
+        let mut builder = MapBuilder::new(None, Int32Builder::new(), StringBuilder::new());
+        builder.keys().append_value(1);
+        builder.values().append_value("a");
+        builder.append(true).unwrap();
+        let array: Arc<dyn Array> = Arc::new(builder.finish());
+        let typ = SqlScalarType::Map {
+            value_type: Box::new(SqlScalarType::String),
+            custom_id: None,
+        };
+        let err = scalar_type_and_array_to_reader(&typ, array).err().unwrap();
+        assert!(
+            err.to_string().contains("unsupported map key type"),
+            "{err}"
+        );
+    }
+
+    #[mz_ore::test]
+    fn range_with_non_boolean_flag_is_an_error() {
+        use arrow::array::ArrayRef;
+        let ints = || -> ArrayRef { Arc::new(Int32Array::from(vec![Some(1)])) };
+        let flag = || -> ArrayRef { Arc::new(BooleanArray::from(vec![true])) };
+        let fields: Vec<(Arc<Field>, ArrayRef)> = vec![
+            (Arc::new(Field::new("lower", DataType::Int32, true)), ints()),
+            (Arc::new(Field::new("upper", DataType::Int32, true)), ints()),
+            (
+                Arc::new(Field::new("lower_inclusive", DataType::Boolean, false)),
+                flag(),
+            ),
+            (
+                Arc::new(Field::new("upper_inclusive", DataType::Boolean, false)),
+                flag(),
+            ),
+            // An integer where a boolean flag is expected.
+            (
+                Arc::new(Field::new("empty", DataType::Int32, false)),
+                ints(),
+            ),
+        ];
+        let array: Arc<dyn Array> = Arc::new(StructArray::from(fields));
+        let typ = SqlScalarType::Range {
+            element_type: Box::new(SqlScalarType::Int32),
+        };
+        let err = scalar_type_and_array_to_reader(&typ, array).err().unwrap();
+        assert!(format!("{err:#}").contains("empty"), "{err:#}");
+    }
+
+    #[mz_ore::test]
+    fn record_with_null_row_and_null_typed_child_is_an_error() {
+        use arrow::array::{ArrayRef, NullArray};
+        let child: ArrayRef = Arc::new(NullArray::new(2));
+        let fields = arrow::datatypes::Fields::from(vec![Field::new("a", DataType::Null, true)]);
+        let nulls = NullBuffer::from(vec![true, false]);
+        let array: Arc<dyn Array> = Arc::new(StructArray::new(fields, vec![child], Some(nulls)));
+        let typ = SqlScalarType::Record {
+            fields: [("a".into(), SqlScalarType::Int32.nullable(true))].into(),
+            custom_id: None,
+        };
+        assert!(scalar_type_and_array_to_reader(&typ, array).is_err());
+    }
 
     #[mz_ore::test]
     #[cfg_attr(miri, ignore)] // unsupported operation: can't call foreign function `decContextDefault` on OS `linux`
