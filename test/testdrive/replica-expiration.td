@@ -245,3 +245,26 @@ ALTER SYSTEM SET compute_replica_expiration_offset = '30d';
 1000
 > DROP MATERIALIZED VIEW events_mv CASCADE;
 > DROP CLUSTER test CASCADE;
+
+# Test that an offset too large to print as a date does not crash a new replica.
+
+$ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
+ALTER SYSTEM SET compute_replica_expiration_offset = '100000000d'
+> CREATE CLUSTER test (SIZE = 'scale=1,workers=1')
+> SET CLUSTER TO test
+> CREATE TABLE events (
+    content TEXT,
+    event_ts TIMESTAMP
+  );
+> CREATE VIEW events_view AS
+  SELECT event_ts, content
+  FROM events
+  WHERE mz_now() <= event_ts + INTERVAL '20 days';
+> CREATE DEFAULT INDEX ON events_view;
+> INSERT INTO events SELECT x::text, now() FROM generate_series(1, 10) AS x;
+> SELECT count(*) FROM events_view;
+10
+> DROP TABLE events CASCADE;
+> DROP CLUSTER test;
+$ postgres-execute connection=postgres://mz_system:materialize@${testdrive.materialize-internal-sql-addr}
+ALTER SYSTEM RESET compute_replica_expiration_offset

@@ -600,17 +600,22 @@ impl ComputeState {
     /// multiple times by checking if the local expiration time is set.
     pub fn apply_expiration_offset(&mut self, offset: Duration) {
         if self.replica_expiration.is_empty() {
-            let offset: EpochMillis = offset
-                .as_millis()
-                .try_into()
-                .expect("duration must fit within u64");
-            let replica_expiration_millis = self.init_system_time + offset;
+            // An expiration that does not fit the timestamp domain means the
+            // replica never expires.
+            let Some(replica_expiration_millis) = expiration_millis(self.init_system_time, offset)
+            else {
+                info!(
+                    ?offset,
+                    "replica expiration offset out of range, not expiring"
+                );
+                return;
+            };
             let replica_expiration = Timestamp::from(replica_expiration_millis);
 
             info!(
-                offset = %offset,
+                ?offset,
                 replica_expiration_millis = %replica_expiration_millis,
-                replica_expiration_utc = %mz_ore::now::to_datetime(replica_expiration_millis),
+                replica_expiration_utc = ?try_to_datetime(replica_expiration_millis),
                 "setting replica expiration",
             );
             self.replica_expiration = Antichain::from_elem(replica_expiration);
@@ -784,7 +789,7 @@ impl<'a> ActiveComputeState<'a> {
                 expiration = ?dataflow_expiration.elements(),
                 expiration_datetime = ?dataflow_expiration
                     .as_option()
-                    .map(|t| mz_ore::now::to_datetime(t.into())),
+                    .and_then(|t| try_to_datetime(t.into())),
                 plan_until = ?dataflow.until.elements(),
                 until = ?until.elements(),
                 "creating dataflow",
@@ -799,7 +804,7 @@ impl<'a> ActiveComputeState<'a> {
                 expiration = ?dataflow_expiration.elements(),
                 expiration_datetime = ?dataflow_expiration
                     .as_option()
-                    .map(|t| mz_ore::now::to_datetime(t.into())),
+                    .and_then(|t| try_to_datetime(t.into())),
                 plan_until = ?dataflow.until.elements(),
                 until = ?until.elements(),
                 "creating dataflow",
@@ -1500,7 +1505,7 @@ impl<'a> ActiveComputeState<'a> {
                 .replica_expiration
                 .as_option()
                 .map(Into::into)
-                .map(mz_ore::now::to_datetime);
+                .and_then(try_to_datetime);
 
             // We error and assert separately to produce structured logs in anything that depends
             // on tracing.
@@ -2188,6 +2193,19 @@ impl CollectionState {
         );
         let _ = self.read_only_tx.send(false);
     }
+}
+
+/// Returns the expiration time for `offset` past `init_system_time`, or `None`
+/// if it is not representable.
+fn expiration_millis(init_system_time: EpochMillis, offset: Duration) -> Option<EpochMillis> {
+    let offset = EpochMillis::try_from(offset.as_millis()).ok()?;
+    init_system_time.checked_add(offset)
+}
+
+/// Like [`mz_ore::now::to_datetime`], but returns `None` for a time that
+/// `chrono` cannot represent.
+fn try_to_datetime(millis: EpochMillis) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::from_timestamp_millis(i64::try_from(millis).ok()?)
 }
 
 #[cfg(test)]

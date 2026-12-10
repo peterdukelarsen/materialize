@@ -46,3 +46,22 @@ fn row_iteration_limit_observes_updates_and_disabled_rows() {
         Err(PeekError::RowIterationLimitExceeded { limit: 5 })
     );
 }
+
+#[mz_ore::test]
+fn expiration_offset_out_of_range() {
+    let now = 1_800_000_000_000;
+    assert_eq!(
+        expiration_millis(now, Duration::from_millis(5)),
+        Some(now + 5)
+    );
+    // Overflows the addition.
+    assert_eq!(
+        expiration_millis(now, Duration::from_millis(u64::MAX)),
+        None
+    );
+    // Does not fit in `u64` milliseconds.
+    assert_eq!(expiration_millis(now, Duration::MAX), None);
+    // Fits in `u64` but not in a `chrono` datetime.
+    assert_eq!(try_to_datetime(u64::MAX - 1), None);
+    assert!(try_to_datetime(now).is_some());
+}
