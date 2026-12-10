@@ -9,7 +9,7 @@
 
 //! Management of user secrets via the local file system.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Context;
@@ -24,22 +24,7 @@ use crate::ProcessOrchestrator;
 #[async_trait]
 impl SecretsController for ProcessOrchestrator {
     async fn ensure(&self, id: CatalogItemId, contents: &[u8]) -> Result<(), anyhow::Error> {
-        let file_path = self.secrets_dir.join(id.to_string());
-        let mut file = OpenOptions::new()
-            .mode(0o600)
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(file_path)
-            .await
-            .with_context(|| format!("writing secret {id}"))?;
-        file.write_all(contents)
-            .await
-            .with_context(|| format!("writing secret {id}"))?;
-        file.sync_all()
-            .await
-            .with_context(|| format!("writing secret {id}"))?;
-        Ok(())
+        write_secret(&self.secrets_dir, id, contents).await
     }
 
     async fn delete(&self, id: CatalogItemId) -> Result<(), anyhow::Error> {
@@ -55,7 +40,13 @@ impl SecretsController for ProcessOrchestrator {
             .await
             .context("listing secrets")?;
         while let Some(dir) = entries.next_entry().await? {
-            let id: CatalogItemId = dir.file_name().to_string_lossy().parse()?;
+            let file_name = dir.file_name();
+            let file_name = file_name.to_string_lossy();
+            // A crash between write and rename can leave a temporary file.
+            if file_name.ends_with(TMP_SUFFIX) {
+                continue;
+            }
+            let id: CatalogItemId = file_name.parse()?;
             ids.push(id);
         }
         Ok(ids)
@@ -89,5 +80,65 @@ impl SecretsReader for ProcessSecretsReader {
             .await
             .with_context(|| format!("reading secret {id}"))?;
         Ok(contents)
+    }
+}
+
+/// Suffix of the temporary file that [`write_secret`] renames into place.
+const TMP_SUFFIX: &str = ".tmp";
+
+async fn write_secret(
+    secrets_dir: &Path,
+    id: CatalogItemId,
+    contents: &[u8],
+) -> Result<(), anyhow::Error> {
+    // Write to a temporary file and rename it over the secret, so that a
+    // concurrent reader never observes a truncated file.
+    let file_path = secrets_dir.join(id.to_string());
+    let tmp_path = secrets_dir.join(format!("{id}{TMP_SUFFIX}"));
+    let mut file = OpenOptions::new()
+        .mode(0o600)
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp_path)
+        .await
+        .with_context(|| format!("writing secret {id}"))?;
+    file.write_all(contents)
+        .await
+        .with_context(|| format!("writing secret {id}"))?;
+    file.sync_all()
+        .await
+        .with_context(|| format!("writing secret {id}"))?;
+    fs::rename(&tmp_path, &file_path)
+        .await
+        .with_context(|| format!("writing secret {id}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 4))]
+    #[cfg_attr(miri, ignore)]
+    async fn rewrite_is_never_observed_empty() {
+        let dir = std::env::temp_dir().join(format!("mz-secrets-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = CatalogItemId::User(1);
+        write_secret(&dir, id, b"password").await.unwrap();
+        let path = dir.clone();
+        let writer = mz_ore::task::spawn(|| "writer", async move {
+            for _ in 0..2000 {
+                write_secret(&path, id, b"password").await.unwrap();
+            }
+        });
+        let reader = ProcessSecretsReader::new(dir.clone());
+        let mut reads = 0;
+        while !writer.is_finished() {
+            assert_eq!(reader.read(id).await.unwrap(), b"password");
+            reads += 1;
+        }
+        assert!(reads > 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
