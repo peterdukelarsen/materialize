@@ -1932,6 +1932,20 @@ async fn execute_table_from_source_preparation(
         );
     }
 
+    if requested_references.is_none()
+        && matches!(
+            connection,
+            GenericSourceConnection::Postgres(_)
+                | GenericSourceConnection::MySql(_)
+                | GenericSourceConnection::SqlServer(_)
+        )
+    {
+        sql_bail!(
+            "CREATE TABLE ... FROM SOURCE requires a (REFERENCE ...) clause for {} sources",
+            connection.name()
+        );
+    }
+
     // Run purification work specific to each source type: resolve the external reference to
     // a fully qualified name and obtain the appropriate details for the source-export statement
     let purified_export = match connection {
