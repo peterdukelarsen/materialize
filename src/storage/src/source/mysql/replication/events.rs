@@ -15,11 +15,12 @@ use std::collections::BTreeMap;
 
 use maplit::btreemap;
 use mysql_async::binlog::events::{OptionalMetaExtractor, QueryEvent, RowsEventData};
+use mysql_async::prelude::Queryable;
 use mz_mysql_util::{MySqlError, pack_mysql_row};
 use mz_ore::iter::IteratorExt;
 use mz_repr::{Diff, Row};
 use mz_storage_types::errors::DataflowError;
-use mz_storage_types::sources::mysql::GtidPartition;
+use mz_storage_types::sources::mysql::{GtidPartition, GtidState};
 use timely::progress::Timestamp;
 use tracing::trace;
 
@@ -31,6 +32,9 @@ use super::super::{DefiniteError, MySqlTableName, TransientError};
 use super::context::ReplContext;
 
 const DIALECT: MySqlDialect = MySqlDialect {};
+
+/// How long to wait for MySQL to commit a DDL statement whose event we already received.
+const DDL_COMMIT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Returns the MySqlTableName for the given table name referenced in a
 /// SQL statement, using the current schema if the table name is unqualified.
@@ -148,6 +152,26 @@ pub(super) async fn handle_query_event(
                         &ctx.config.config.connection_context.ssh_tunnel_manager,
                     )
                     .await?;
+                // NOTE: MySQL sends the event before the statement commits, so the schema read
+                // below can return the old schema. A GTID counts as executed only after the commit.
+                let (Some(source_id), GtidState::Active(tx_id)) =
+                    (new_gtid.interval().singleton(), new_gtid.timestamp())
+                else {
+                    return Err(TransientError::Generic(anyhow::anyhow!(
+                        "DDL event at a GTID that is not a single transaction: {new_gtid:?}"
+                    )));
+                };
+                let timed_out: Option<i64> = conn
+                    .query_first(format!(
+                        "SELECT WAIT_FOR_EXECUTED_GTID_SET('{source_id}:{tx_id}', {})",
+                        DDL_COMMIT_WAIT.as_secs()
+                    ))
+                    .await?;
+                if timed_out != Some(0) {
+                    return Err(TransientError::Generic(anyhow::anyhow!(
+                        "timed out waiting for MySQL to commit the DDL at {source_id}:{tx_id}"
+                    )));
+                }
                 for (err_output, err) in
                     verify_schemas(&mut *conn, btreemap! { &table => info }).await?
                 {
