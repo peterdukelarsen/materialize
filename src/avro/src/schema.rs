@@ -933,6 +933,8 @@ fn can_promote(writer: &SchemaPiece, reader: &SchemaPiece) -> bool {
             | (Long, Float)
             | (Long, Double)
             | (Float, Double)
+            | (String, Bytes)
+            | (Bytes, String)
     )
 }
 
@@ -2846,12 +2848,11 @@ mod tests {
             }
         }
 
-        // Over the numeric kinds, for distinct kinds the two must agree
+        // Over the primitive kinds, for distinct kinds the two must agree
         // exactly. (Identical kinds resolve trivially but are not promotions,
         // so matching reports false for them; exclude `w == r`.)
-        let numeric = ["int", "long", "float", "double"];
-        for w in numeric {
-            for r in numeric {
+        for w in primitives {
+            for r in primitives {
                 if w != r {
                     assert_eq!(
                         promotes(w, r),
