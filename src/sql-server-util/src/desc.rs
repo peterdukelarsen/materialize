@@ -576,7 +576,13 @@ fn parse_data_type(
             }
             (SqlScalarType::Bytes, SqlServerColumnDecodeType::Bytes)
         }
-        "json" => (SqlScalarType::Jsonb, SqlServerColumnDecodeType::String),
+        "json" => {
+            return Err(UnsupportedDataType {
+                column_name: raw.name.to_string(),
+                column_type: raw.data_type.to_string(),
+                reason: "the native json type cannot be decoded".to_string(),
+            });
+        }
         "date" => (SqlScalarType::Date, SqlServerColumnDecodeType::NaiveDate),
         // SQL Server supports a scale of (and defaults to) 7 digits (aka 100 nanoseconds)
         // for time related types.
@@ -1347,6 +1353,17 @@ mod tests {
             self.scale = scale;
             self
         }
+    }
+
+    #[mz_ore::test]
+    fn native_json_is_unsupported() {
+        let raw = SqlServerColumnRaw::new("j", "json");
+        let col = SqlServerColumnDesc::new(&raw);
+        assert!(col.column_type.is_none());
+        assert!(matches!(
+            col.decode_type,
+            SqlServerColumnDecodeType::Unsupported { .. }
+        ));
     }
 
     #[mz_ore::test]
