@@ -130,12 +130,12 @@ impl OneshotFormat for ParquetFormat {
         let struct_array = StructArray::from(record_batch);
         let reader = mz_arrow_util::reader::ArrowReader::new(&self.desc, struct_array)
             .inspect_err(|err| tracing::warn!("error: {err:#?}"))
-            .map_err(|err| StorageErrorXKind::ParquetError(err.to_string().into()))
+            .map_err(|err| StorageErrorXKind::ParquetError(format!("{err:#}").into()))
             .context("reader")?;
         let rows_read = reader
             .read_all(rows)
             .inspect_err(|err| tracing::warn!("error: {err:#?}"))
-            .map_err(|err| StorageErrorXKind::ParquetError(err.to_string().into()))
+            .map_err(|err| StorageErrorXKind::ParquetError(format!("{err:#}").into()))
             .context("read_all")?;
 
         Ok(rows_read)
@@ -260,5 +260,46 @@ impl<'de> Deserialize<'de> for ParquetRowGroup {
             .map_err(serde::de::Error::custom)?;
 
         Ok(ParquetRowGroup { record_batch })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, Int32Array, RecordBatch, StructArray};
+    use arrow::datatypes::{DataType, Field};
+    use mz_repr::{RelationDesc, SqlScalarType};
+
+    use super::*;
+    use crate::oneshot_source::OneshotFormat;
+
+    #[mz_ore::test]
+    fn decode_error_names_the_cause() {
+        // A record column whose field `a` is declared text but holds integers.
+        let desc = RelationDesc::builder()
+            .with_column(
+                "r",
+                SqlScalarType::Record {
+                    fields: [("a".into(), SqlScalarType::String.nullable(true))].into(),
+                    custom_id: None,
+                }
+                .nullable(true),
+            )
+            .finish();
+        let a: ArrayRef = Arc::new(Int32Array::from(vec![Some(1)]));
+        let r: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("a", DataType::Int32, true)),
+            a,
+        )]));
+        let record_batch = RecordBatch::try_from_iter([("r", r)]).unwrap();
+        let err = ParquetFormat::new(desc)
+            .decode_chunk(ParquetRowGroup { record_batch }, &mut vec![])
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unsupported: (String, Int32)"),
+            "message: {msg}"
+        );
     }
 }
