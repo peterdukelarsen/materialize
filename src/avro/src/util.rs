@@ -111,6 +111,10 @@ fn decode_variable<R: Read>(reader: &mut R) -> Result<u64, AvroError> {
             return Err(AvroError::Decode(DecodeError::IntDecodeOverflow));
         }
         reader.read_exact(&mut buf[..])?;
+        // The tenth byte holds only the top bit of a 64-bit value.
+        if j == 9 && (buf[0] & 0x7F) > 1 {
+            return Err(AvroError::Decode(DecodeError::IntDecodeOverflow));
+        }
         i |= (u64::from(buf[0] & 0x7F)) << (j * 7);
         if (buf[0] >> 7) == 0 {
             break;
@@ -205,6 +209,18 @@ mod tests {
     fn test_overflow() {
         let causes_left_shift_overflow: &[u8] = &[0xe1, 0xe1, 0xe1, 0xe1, 0xe1];
         assert_err!(decode_variable(&mut &causes_left_shift_overflow[..]));
+    }
+
+    #[mz_ore::test]
+    fn tenth_byte_overflow() {
+        // u64::MAX is nine 0xFF bytes and a final 0x01.
+        let max = [0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+        assert_eq!(decode_variable(&mut &max[..]).unwrap(), u64::MAX);
+        // Any other payload in the tenth byte does not fit in 64 bits.
+        let over = [0xFFu8, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x02];
+        assert!(decode_variable(&mut &over[..]).is_err());
+        let over = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7F];
+        assert!(decode_variable(&mut &over[..]).is_err());
     }
 
     #[mz_ore::test]
