@@ -755,7 +755,7 @@ fn sink_collection<'scope>(
                 // Materialize backup/restore we log an error so that it appears on Sentry but
                 // leaves the rest of the objects in the cluster unaffected.
                 error!("{err}");
-                return Err(anyhow!("{err}").into());
+                return Err(anyhow::Error::new(Overcompacted(err)).into());
             }
 
             info!(
@@ -888,7 +888,19 @@ fn sink_collection<'scope>(
         })
     });
 
-    let statuses = errors.map(|error: Rc<ContextCreationError>| {
+    let statuses = errors.map(|error: Rc<ContextCreationError>| sink_error_status(&error));
+
+    (statuses, button.press_on_drop())
+}
+
+/// The input compacted past the sink's resume upper. A restart cannot clear this.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct Overcompacted(String);
+
+/// The status the sink operator reports for `error`.
+fn sink_error_status(error: &ContextCreationError) -> HealthStatusMessage {
+    {
         let hint = match *error {
             ContextCreationError::KafkaError(KafkaError::Transaction(ref e)) => {
                 if e.is_retriable() && e.code() == RDKafkaErrorCode::OperationTimedOut {
@@ -903,18 +915,23 @@ fn sink_collection<'scope>(
             _ => None,
         };
 
+        let message = format!("{}", error.display_with_causes());
+        let overcompacted =
+            matches!(error, ContextCreationError::Other(e) if e.is::<Overcompacted>());
         HealthStatusMessage {
             id: None,
-            update: HealthStatusUpdate::halting(format!("{}", error.display_with_causes()), hint),
+            update: if overcompacted {
+                HealthStatusUpdate::suspending(message, hint)
+            } else {
+                HealthStatusUpdate::halting(message, hint)
+            },
             namespace: if matches!(*error, ContextCreationError::Ssh(_)) {
                 StatusNamespace::Ssh
             } else {
                 StatusNamespace::Kafka
             },
         }
-    });
-
-    (statuses, button.press_on_drop())
+    }
 }
 
 /// Determines the latest progress record from the specified topic for the given
@@ -1785,6 +1802,22 @@ mod test {
     use mz_ore::assert_err;
 
     use super::*;
+
+    #[mz_ore::test]
+    fn sink_error_status_suspends_overcompaction() {
+        let err = ContextCreationError::Other(anyhow::Error::new(Overcompacted("gone".into())));
+        let status = sink_error_status(&err);
+        assert_eq!(
+            status.update.stall_action(),
+            crate::healthcheck::StallAction::Suspend
+        );
+        let err = ContextCreationError::Other(anyhow!("something else"));
+        let status = sink_error_status(&err);
+        assert_ne!(
+            status.update.stall_action(),
+            crate::healthcheck::StallAction::Suspend
+        );
+    }
 
     #[mz_ore::test]
     fn encode_error_status_suspends_only_schema_incompatibility() {
