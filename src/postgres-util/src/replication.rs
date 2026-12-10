@@ -137,6 +137,18 @@ pub async fn validate_no_rls_policies(
                             FROM unnest(pp.polroles) AS r(role_oid)
                             WHERE pg_has_role(CURRENT_USER, r.role_oid, 'USAGE')
                         )
+                    )
+                UNION
+                SELECT
+                    format('%I.%I', n.nspname, pc.relname) AS qualified_name
+                FROM pg_class pc
+                JOIN pg_namespace n ON n.oid = pc.relnamespace
+                WHERE
+                    pc.oid = ANY($1::oid[])
+                    AND pc.relrowsecurity
+                    AND (
+                        pc.relforcerowsecurity
+                        OR NOT pg_has_role(CURRENT_USER, pc.relowner, 'USAGE')
                     );"
         ),
         &[&table_oids],
