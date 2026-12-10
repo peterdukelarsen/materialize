@@ -85,6 +85,7 @@ use mz_dyncfg::ConfigSet;
 use mz_ore::cast::CastFrom;
 use mz_ore::future::InTask;
 use mz_postgres_util::PostgresError;
+use mz_postgres_util::schema_change::{SchemaChange, SchemaChangeError};
 use mz_postgres_util::{Client, Sql, execute, query_opt, simple_query_opt, sql};
 use mz_repr::{Datum, DatumVec, Diff, GlobalId, Row};
 use mz_storage_types::dyncfgs::PG_SCHEMA_VALIDATION_INTERVAL;
@@ -1243,29 +1244,47 @@ fn extract_transaction<'a>(
                             .enumerate()
                             .map(|(idx, col)| (col.name().unwrap(), idx))
                             .collect();
-                        for info in outputs.values_mut() {
-                            let projection: Option<Vec<_>> = info
+                        outputs.retain(|output_index, info| {
+                            let projection: Result<Vec<_>, _> = info
                                 .desc
                                 .columns
                                 .iter()
-                                .map(|col| column_positions.get(&*col.name).copied())
+                                .map(|col| {
+                                    column_positions.get(&*col.name).copied().ok_or(&col.name)
+                                })
                                 .collect();
                             match projection {
-                                Some(projection) => info.projection = Some(projection),
+                                Ok(projection) => {
+                                    info.projection = Some(projection);
+                                    true
+                                }
                                 // This message describes a schema from before the output was
                                 // created, which need not cover `desc`. Retaining the previous
                                 // projection is safe: messages at these LSNs are ignored, and the
                                 // schema change that made the columns diverge invalidates the
                                 // upstream's relation cache, so another Relation message arrives
                                 // ahead of the first message that isn't ignored.
-                                None if info.ignores(commit_lsn) => (),
-                                None => panic!(
-                                    "Relation message for {rel_id} at {commit_lsn} does not \
-                                     cover the captured schema of {}",
-                                    info.desc.name
-                                ),
+                                Err(_) if info.ignores(commit_lsn) => true,
+                                // The stream does not carry a captured column, for example
+                                // because a publication column list leaves it out.
+                                Err(column) => {
+                                    let error = SchemaChangeError {
+                                        namespace: info.desc.namespace.clone(),
+                                        name: info.desc.name.clone(),
+                                        oid: rel_id,
+                                        change: SchemaChange::ColumnDropped {
+                                            column: column.to_string(),
+                                        },
+                                    };
+                                    schema_errors.push(TransactionEvent::Seal(Seal {
+                                        output_index: *output_index,
+                                        resume_upper: info.resume_upper.clone(),
+                                        error: DefiniteError::IncompatibleSchema(error),
+                                    }));
+                                    false
+                                }
                             }
-                        }
+                        });
                         for schema_error in schema_errors {
                             yield schema_error;
                         }
