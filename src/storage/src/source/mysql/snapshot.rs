@@ -1129,7 +1129,8 @@ pub(crate) fn render<'scope>(
                                 row_val,
                                 &output.desc,
                                 None,
-                                output.binlog_full_metadata,
+                                // The snapshot query returns column names, see `build_snapshot_query`.
+                                true,
                             ) {
                                 Ok(row) => Ok(SourceMessage {
                                     key: Row::default(),
@@ -1303,19 +1304,13 @@ fn build_snapshot_query(
     pk_range: Option<&PkRange>,
 ) -> (String, Vec<Value>) {
     let info = outputs.first().expect("MySQL table info");
-    for output in &outputs[1..] {
-        // the columns may be decoded based on position, and different outputs may replicate
-        // different columns, so we need to ensure that all columns are accounted for.
-        assert!(
-            info.desc.columns.len() == output.desc.columns.len(),
-            "Mismatch in table descriptions for {}",
-            info.table_name
-        );
-    }
-    let columns = info
-        .desc
-        .columns
+    // Outputs of one table can hold different descriptions when the upstream table changed
+    // between their creation. Rows are decoded by name, so select every column any output reads.
+    let mut seen = BTreeSet::new();
+    let columns = outputs
         .iter()
+        .flat_map(|output| output.desc.columns.iter())
+        .filter(|col| col.column_type.is_some() && seen.insert(col.name.as_str()))
         .map(|col| quote_identifier(&col.name))
         .join(", ");
     let mut query = format!("SELECT {} FROM {}", columns, info.table_name);
@@ -1412,7 +1407,7 @@ mod tests {
             .iter()
             .map(|col| MySqlColumnDesc {
                 name: col.to_string(),
-                column_type: None,
+                column_type: Some(mz_repr::SqlScalarType::Int32.nullable(true)),
                 meta: None,
             })
             .collect::<Vec<_>>();
@@ -1444,6 +1439,49 @@ mod tests {
     }
 
     #[mz_ore::test]
+    fn snapshot_query_differing_descriptions() {
+        let table = MySqlTableName("s".to_string(), "t".to_string());
+        let info = |cols: &[(&str, bool)]| SourceOutputInfo {
+            output_index: 1,
+            table_name: table.clone(),
+            desc: MySqlTableDesc {
+                schema_name: "s".to_string(),
+                name: "t".to_string(),
+                columns: cols
+                    .iter()
+                    .map(|(name, read)| MySqlColumnDesc {
+                        name: name.to_string(),
+                        column_type: read.then(|| mz_repr::SqlScalarType::Int32.nullable(true)),
+                        meta: None,
+                    })
+                    .collect(),
+                keys: BTreeSet::default(),
+            },
+            text_columns: vec![],
+            exclude_columns: vec![],
+            initial_gtid_set: Antichain::default(),
+            resume_upper: Antichain::default(),
+            export_id: mz_repr::GlobalId::User(1),
+            binlog_full_metadata: false,
+        };
+        // Created before and after an upstream ADD COLUMN.
+        let (query, _) = build_snapshot_query(
+            &[
+                info(&[("a", true), ("b", true)]),
+                info(&[("a", true), ("b", true), ("c", true)]),
+            ],
+            None,
+        );
+        assert_eq!(query, "SELECT `a`, `b`, `c` FROM `s`.`t`");
+        // An excluded column that was dropped upstream is not selected.
+        let (query, _) = build_snapshot_query(
+            &[info(&[("a", true), ("b", false)]), info(&[("a", true)])],
+            None,
+        );
+        assert_eq!(query, "SELECT `a` FROM `s`.`t`");
+    }
+
+    #[mz_ore::test]
     fn snapshot_query_with_pk_range() {
         let schema_name = "myschema".to_string();
         let table_name = "mytable".to_string();
@@ -1452,7 +1490,7 @@ mod tests {
             .iter()
             .map(|col| MySqlColumnDesc {
                 name: col.to_string(),
-                column_type: None,
+                column_type: Some(mz_repr::SqlScalarType::Int32.nullable(true)),
                 meta: None,
             })
             .collect::<Vec<_>>();
