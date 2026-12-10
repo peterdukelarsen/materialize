@@ -216,4 +216,22 @@ z "zion"
 #c "anotha one" <null>
 #😊 "lets see what happens" <null>
 
+# A capture instance recreated upstream under a different case must not panic the source.
+> ALTER CLUSTER src_tables SET (REPLICATION FACTOR = 0);
+
+$ sql-server-execute name=sql-server
+EXEC sys.sp_cdc_disable_table @source_schema = 'dbo', @source_name = 't1_pk', @capture_instance = N't1_pk_cdc1';
+EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 't1_pk', @role_name = 'SA', @capture_instance = N'T1_PK_CDC1', @supports_net_changes = 0;
+
+> CREATE TABLE t3 FROM SOURCE ms_src (REFERENCE t1_pk);
+
+$ sql-server-execute name=sql-server
+EXEC sys.sp_cdc_disable_table @source_schema = 'dbo', @source_name = 't1_pk', @capture_instance = N'T1_PK_CDC1';
+EXEC sys.sp_cdc_enable_table @source_schema = 'dbo', @source_name = 't1_pk', @role_name = 'SA', @capture_instance = N't1_pk_cdc1', @supports_net_changes = 0;
+
+> ALTER CLUSTER src_tables SET (REPLICATION FACTOR = 1);
+
+> SELECT status, error LIKE '%is less than the minimum%' FROM mz_internal.mz_source_statuses WHERE name = 'ms_src';
+stalled true
+
 > DROP SOURCE ms_src CASCADE;

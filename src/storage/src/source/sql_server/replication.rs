@@ -164,12 +164,25 @@ pub(crate) fn render<'scope>(
                     .map(|i| i.as_ref());
 
             // TODO (maz): we can avoid this query by using SourceOutputInfo
-            let snapshot_tables =
+            let mut snapshot_tables =
                 mz_sql_server_util::inspect::get_tables_for_capture_instance(
                     &mut client,
                     snapshot_instances,
                 )
                 .await?;
+            // NOTE: SQL Server matches capture instance names under the database collation, so
+            // the returned spelling can differ from the stored name that keys the maps above.
+            for table in &mut snapshot_tables {
+                let returned = &table.capture_instance.name;
+                let stored = capture_instance_to_snapshot
+                    .keys()
+                    .find(|stored| *stored == returned || stored.eq_ignore_ascii_case(returned))
+                    .cloned()
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("unexpected capture instance from upstream: {returned}")
+                    })?;
+                Arc::make_mut(&mut table.capture_instance).name = stored;
+            }
 
             // validate that the restore_history_id hasn't changed
             let current_restore_history_id = get_latest_restore_history_id(&mut client).await?;
