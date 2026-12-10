@@ -297,3 +297,45 @@ contains:wrong number of columns
 > RESET CLUSTER;
 
 > DROP CLUSTER copy_from_atomic;
+
+# Without a column list every table column comes from the file, in table order,
+# also when several columns have defaults.
+$ s3-file-upload bucket=copytos3 key=dflt/bi.csv repeat=1
+10,20,30
+
+$ s3-set-presigned-url bucket=copytos3 key=dflt/bi.csv var-name=bi_url
+
+$ s3-file-upload bucket=copytos3 key=dflt/vc.csv repeat=1
+one,two,three
+
+$ s3-set-presigned-url bucket=copytos3 key=dflt/vc.csv var-name=vc_url
+
+> CREATE TABLE dflt_bi (a bigint DEFAULT 0, b bigint DEFAULT 0, c bigint);
+> COPY INTO dflt_bi FROM '${bi_url}' (FORMAT CSV);
+> SELECT * FROM dflt_bi;
+10 20 30
+
+> CREATE TABLE dflt_vc (a varchar(10) DEFAULT 'x', b varchar(10) DEFAULT 'x', c varchar(10));
+> COPY INTO dflt_vc FROM '${vc_url}' (FORMAT CSV);
+> SELECT * FROM dflt_vc;
+one two three
+
+# A column whose default cannot be evaluated in the copy is never defaulted without a column list.
+> CREATE TABLE dflt_now (a bigint, ts timestamptz DEFAULT now(), c bigint);
+$ s3-file-upload bucket=copytos3 key=dflt/now.csv repeat=1
+1,2020-01-01 00:00:00+00,3
+
+$ s3-set-presigned-url bucket=copytos3 key=dflt/now.csv var-name=now_url
+> COPY INTO dflt_now FROM '${now_url}' (FORMAT CSV);
+> SELECT a, c FROM dflt_now;
+1 3
+
+# An explicit column list still fills the omitted column with its default.
+> CREATE TABLE dflt_list (a bigint DEFAULT 7, b bigint DEFAULT 7, c bigint);
+$ s3-file-upload bucket=copytos3 key=dflt/two.csv repeat=1
+10,30
+
+$ s3-set-presigned-url bucket=copytos3 key=dflt/two.csv var-name=two_url
+> COPY INTO dflt_list (a, c) FROM '${two_url}' (FORMAT CSV);
+> SELECT * FROM dflt_list;
+10 7 30
