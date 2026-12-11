@@ -64,12 +64,12 @@ use crate::util::ClientTransmitter;
 //
 // The exceptions are:
 //
-// - Rename/swap commands enter through `sequence_rename_command` and execute in the catalog.
+// - Retained DDL commands enter through command admission and execute in the catalog.
 // - Creating a role during connection startup. In this scenario, the session has not been properly
 // initialized and we need to skip directly to creating role. We have a specific method,
 // `sequence_create_role_for_startup` for this purpose.
 // - Methods that continue the execution of some plan that was being run asynchronously, such as
-// `sequence_staged` and `sequence_create_connection_stage_finish`.
+// `sequence_staged`.
 // - The frontend sequencing paths call `emit_optimizer_notices` and
 //   `explain_pushdown_future_inner`, which the coordinator uses as well.
 
@@ -78,11 +78,10 @@ mod inner;
 impl Coordinator {
     /// Selects and records the execution cluster, checking its restrictions.
     pub(super) fn prepare_plan_execution(
-        &mut self,
+        &self,
         ctx: &ExecuteContext,
         plan: &Plan,
     ) -> Result<(TargetCluster, Option<mz_controller_types::ClusterId>), AdapterError> {
-        // Scope the borrow of the Catalog because we need to mutate the Coordinator state below.
         let target_cluster = match ctx.session().transaction().cluster() {
             // Use the current transaction's cluster.
             Some(cluster_id) => TargetCluster::Transaction(cluster_id),
@@ -187,9 +186,10 @@ impl Coordinator {
                     soft_panic_or_log!("{msg}");
                     ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }
-                Plan::CreateConnection(plan) => {
-                    self.sequence_create_connection(ctx, plan, resolved_ids)
-                        .await;
+                Plan::CreateConnection(_) => {
+                    let msg = "CREATE CONNECTION must execute as a catalog command";
+                    soft_panic_or_log!("{msg}");
+                    ctx.retire(Err(AdapterError::Internal(msg.into())));
                 }
                 Plan::CreateDatabase(plan) => {
                     let result = self.sequence_create_database(ctx.session_mut(), plan).await;
@@ -266,6 +266,10 @@ impl Coordinator {
                     let res = self
                         .sequence_create_network_policy(ctx.session(), plan)
                         .await;
+                    ctx.retire(res);
+                }
+                Plan::CreateQueryPolicy(plan) => {
+                    let res = self.sequence_create_query_policy(ctx.session(), plan).await;
                     ctx.retire(res);
                 }
                 Plan::Comment(plan) => {
@@ -457,6 +461,10 @@ impl Coordinator {
                     let res = self
                         .sequence_alter_network_policy(ctx.session(), plan)
                         .await;
+                    ctx.retire(res);
+                }
+                Plan::AlterQueryPolicy(plan) => {
+                    let res = self.sequence_alter_query_policy(ctx.session(), plan).await;
                     ctx.retire(res);
                 }
                 Plan::DiscardTemp => {

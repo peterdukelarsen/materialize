@@ -240,9 +240,7 @@ impl EnvelopeHandler for UpsertEnvelopeHandler {
         materialize_arrow_schema: &Arc<ArrowSchema>,
     ) -> anyhow::Result<Self> {
         let Some((_, equality_indices)) = &connection.key_desc_and_indices else {
-            return Err(anyhow::anyhow!(
-                "Iceberg sink requires key columns for equality deletes"
-            ));
+            return Err(StallingError::MissingKey.into());
         };
 
         let equality_ids = equality_ids_for_indices(
@@ -881,7 +879,7 @@ async fn try_commit_batch(
     let mut snapshots: Vec<_> = table.metadata().snapshots().cloned().collect();
     let last = match retrieve_upper_from_snapshots(&mut snapshots) {
         Ok(last) => last,
-        Err(e) => return (table, RetryResult::RetryableErr(anyhow!(e))),
+        Err(e) => return (table, RetryResult::RetryableErr(e.into())),
     };
     if let Some((last_frontier, last_id, last_version)) = last {
         // Just in case the sink was recreated, check both sink ID and version to see if it was us.
@@ -902,14 +900,14 @@ async fn try_commit_batch(
             // We've been superseded by a new version of the sink.
             return (
                 table,
-                RetryResult::FatalErr(anyhow!(
-                    "Iceberg table '{}' has been modified by another writer \
-                    with version {}. Current sink version: {}. \
-                    Frontiers may be out of sync, aborting to avoid data loss.",
-                    conn_table,
-                    last_version,
-                    sink_version,
-                )),
+                RetryResult::FatalErr(
+                    StallingError::FencedAtCommit {
+                        table: conn_table.to_string(),
+                        writer_version: last_version,
+                        sink_version,
+                    }
+                    .into(),
+                ),
             );
         }
 
@@ -1095,6 +1093,66 @@ fn type_name(ty: &Type) -> String {
     }
 }
 
+/// An error a restart cannot clear, so the sink stalls without restarting until a user intervenes.
+#[derive(Debug, thiserror::Error)]
+enum StallingError {
+    #[error("Iceberg table '{table_name}' schema does not match expected schema: {mismatch}")]
+    SchemaMismatch {
+        table_name: String,
+        mismatch: String,
+    },
+    #[error("{0}")]
+    Overcompacted(String),
+    #[error(
+        "Fenced off by newer sink version: resume_version {resume_version}, sink_version {sink_version}"
+    )]
+    FencedAtStartup {
+        resume_version: u64,
+        sink_version: u64,
+    },
+    #[error(
+        "Iceberg table '{table}' has been modified by another writer with version \
+         {writer_version}. Current sink version: {sink_version}. Frontiers may be out of sync, \
+         aborting to avoid data loss."
+    )]
+    FencedAtCommit {
+        table: String,
+        writer_version: u64,
+        sink_version: u64,
+    },
+    #[error(
+        "Iceberg table is in an inconsistent state: snapshot {snapshot_id} has operation \
+         '{operation}' but is missing 'mz-frontier' property. Schema or partition spec evolution \
+         is not supported."
+    )]
+    MissingFrontier { snapshot_id: i64, operation: String },
+    #[error("Failed to parse {property} from snapshot properties")]
+    InvalidSnapshotProperty {
+        property: &'static str,
+        #[source]
+        source: anyhow::Error,
+    },
+    #[error(transparent)]
+    InvalidSchema(anyhow::Error),
+    #[error("Iceberg sink requires key columns for equality deletes")]
+    MissingKey,
+}
+
+/// The status an operator reports for `error`.
+fn error_status(error: &anyhow::Error) -> HealthStatusMessage {
+    let message = format!("{}", error.display_with_causes());
+    let update = if error.is::<StallingError>() {
+        HealthStatusUpdate::suspending(message, None)
+    } else {
+        HealthStatusUpdate::halting(message, None)
+    };
+    HealthStatusMessage {
+        id: None,
+        update,
+        namespace: StatusNamespace::Iceberg,
+    }
+}
+
 /// Load an existing Iceberg table or create it if it doesn't exist.
 async fn load_or_create_table(
     catalog: &dyn Catalog,
@@ -1112,11 +1170,11 @@ async fn load_or_create_table(
             // TODO: Add proper schema evolution/validation to ensure compatibility
             let current_schema = table.metadata().current_schema();
             if let Some(mismatch) = schema_mismatch(current_schema, schema) {
-                anyhow::bail!(
-                    "Iceberg table '{}' schema does not match expected schema: {}",
+                return Err(StallingError::SchemaMismatch {
                     table_name,
-                    mismatch
-                );
+                    mismatch,
+                }
+                .into());
             }
             Ok(table)
         }
@@ -1162,7 +1220,16 @@ async fn load_or_create_table(
 /// The input slice will be sorted by sequence number in descending order.
 fn retrieve_upper_from_snapshots(
     snapshots: &mut [Arc<Snapshot>],
-) -> anyhow::Result<Option<(Antichain<Timestamp>, GlobalId, u64)>> {
+) -> Result<Option<(Antichain<Timestamp>, GlobalId, u64)>, StallingError> {
+    fn invalid_property<E: Into<anyhow::Error>>(
+        property: &'static str,
+    ) -> impl FnOnce(E) -> StallingError {
+        move |source| StallingError::InvalidSnapshotProperty {
+            property,
+            source: source.into(),
+        }
+    }
+
     snapshots.sort_by(|a, b| Ord::cmp(&b.sequence_number(), &a.sequence_number()));
 
     for snapshot in snapshots {
@@ -1172,17 +1239,17 @@ fn retrieve_upper_from_snapshots(
             props.get("mz-sink-id"),
             props.get("mz-sink-version"),
         ) {
-            let frontier: Vec<Timestamp> = serde_json::from_str(frontier_json)
-                .context("Failed to deserialize frontier from snapshot properties")?;
+            let frontier: Vec<Timestamp> =
+                serde_json::from_str(frontier_json).map_err(invalid_property("mz-frontier"))?;
             let frontier = Antichain::from_iter(frontier);
 
             let sink_id = sink_id_str
                 .parse::<GlobalId>()
-                .context("Failed to parse mz-sink-id from snapshot properties")?;
+                .map_err(invalid_property("mz-sink-id"))?;
 
             let sink_version = sink_version_str
                 .parse::<u64>()
-                .context("Failed to parse mz-sink-version from snapshot properties")?;
+                .map_err(invalid_property("mz-sink-version"))?;
 
             return Ok(Some((frontier, sink_id, sink_version)));
         }
@@ -1191,11 +1258,10 @@ fn retrieve_upper_from_snapshots(
             // right now other than assume they will be the only operation writing "replace" operations.
             // That means if we find a snapshot with some other operation, but no mz-frontier, we are in an
             // inconsistent state and have to error out.
-            anyhow::bail!(
-                "Iceberg table is in an inconsistent state: snapshot {} has operation '{}' but is missing 'mz-frontier' property. Schema or partition spec evolution is not supported.",
-                snapshot.snapshot_id(),
-                snapshot.summary().operation.as_str(),
-            );
+            return Err(StallingError::MissingFrontier {
+                snapshot_id: snapshot.snapshot_id(),
+                operation: snapshot.summary().operation.as_str().to_string(),
+            });
         }
     }
 
@@ -1334,6 +1400,10 @@ fn mint_batch_descriptions<'scope>(
                 return Ok(());
             }
 
+            fail::fail_point!("iceberg_sink_creation_error", |_| Err(anyhow::anyhow!(
+                "synthetic error"
+            )));
+
             let table_ident = TableIdent::new(
                 NamespaceIdent::new(connection.namespace.clone()),
                 connection.table.clone(),
@@ -1397,14 +1467,15 @@ fn mint_batch_descriptions<'scope>(
                     &resume_upper,
                     "drop the Iceberg table and recreate the sink",
                 );
-                // This would normally be an assertion but because it can happen after a
-                // Materialize backup/restore we log an error so that it appears on Sentry but
-                // leaves the rest of the objects in the cluster unaffected.
-                return Err(anyhow::anyhow!("{err}"));
+                return Err(StallingError::Overcompacted(err).into());
             };
 
             if resume_version > sink_version {
-                anyhow::bail!("Fenced off by newer sink version: resume_version {}, sink_version {}", resume_version, sink_version);
+                return Err(StallingError::FencedAtStartup {
+                    resume_version,
+                    sink_version,
+                }
+                .into());
             }
 
             let mut initialized = false;
@@ -1566,11 +1637,7 @@ fn mint_batch_descriptions<'scope>(
         })
     });
 
-    let statuses = errors.map(|error| HealthStatusMessage {
-        id: None,
-        update: HealthStatusUpdate::halting(format!("{}", error.display_with_causes()), None),
-        namespace: StatusNamespace::Iceberg,
-    });
+    let statuses = errors.map(|error| error_status(&error));
     (
         batch_desc_stream,
         table_ready_stream,
@@ -1784,7 +1851,8 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
                         materialize_arrow_schema.as_ref(),
                         current_schema.as_ref(),
                     )
-                    .context("Failed to merge Materialize metadata into Iceberg schema")?,
+                    .context("Failed to merge Materialize metadata into Iceberg schema")
+                    .map_err(StallingError::InvalidSchema)?,
                 );
 
                 // A catalog that manages where data files live advertises it through
@@ -2063,11 +2131,7 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
             })
         });
 
-    let statuses = errors.map(|error| HealthStatusMessage {
-        id: None,
-        update: HealthStatusUpdate::halting(format!("{}", error.display_with_causes()), None),
-        namespace: StatusNamespace::Iceberg,
-    });
+    let statuses = errors.map(|error| error_status(&error));
     (output_stream, statuses, button.press_on_drop())
 }
 
@@ -2177,6 +2241,25 @@ mod tests {
     use mz_storage_types::sinks::ICEBERG_UINT64_DECIMAL_PRECISION;
 
     use super::*;
+
+    #[mz_ore::test]
+    fn error_status_suspends_only_stalling_errors() {
+        use crate::healthcheck::StallAction;
+
+        let wrapped = Err::<(), anyhow::Error>(StallingError::MissingKey.into())
+            .context("failed to commit batch")
+            .unwrap_err();
+        assert_eq!(
+            error_status(&wrapped).update.stall_action(),
+            StallAction::Suspend
+        );
+        assert_eq!(
+            error_status(&anyhow!("catalog unreachable"))
+                .update
+                .stall_action(),
+            StallAction::Restart
+        );
+    }
 
     /// The URI a data file is committed under, as the manifest records it.
     fn manifest_uri(configured_path: Option<&str>, location: &str) -> String {
@@ -3362,11 +3445,7 @@ fn commit_to_iceberg<'scope>(
         })
     });
 
-    let statuses = errors.map(|error| HealthStatusMessage {
-        id: None,
-        update: HealthStatusUpdate::halting(format!("{}", error.display_with_causes()), None),
-        namespace: StatusNamespace::Iceberg,
-    });
+    let statuses = errors.map(|error| error_status(&error));
 
     (statuses, button.press_on_drop())
 }
@@ -3441,15 +3520,9 @@ impl<'scope> SinkRender<'scope> for IcebergSinkConnection {
             })() {
                 Ok(schemas) => schemas,
                 Err(err) => {
-                    let error_stream = std::iter::once(HealthStatusMessage {
-                        id: None,
-                        update: HealthStatusUpdate::halting(
-                            format!("{}", err.display_with_causes()),
-                            None,
-                        ),
-                        namespace: StatusNamespace::Iceberg,
-                    })
-                    .to_stream(scope);
+                    // The schemas depend only on the sink's definition.
+                    let err = StallingError::InvalidSchema(err).into();
+                    let error_stream = std::iter::once(error_status(&err)).to_stream(scope);
                     return (error_stream, vec![]);
                 }
             };

@@ -24,6 +24,7 @@ from datetime import UTC, datetime, timedelta
 from statistics import quantiles
 from textwrap import dedent
 from threading import Event, Thread
+from typing import Any, Literal
 
 import psycopg
 import requests
@@ -96,20 +97,20 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
 
     slow_tests = [
         "crash-on-replica-expiration-index",
+        "pg-late-add-restart",
         "test-incident-70",
         "test-refresh-mv-restart",
         "test-slow-seqno-hold",
     ]
 
     def process(name: str) -> None:
-        # incident-70, crash-on-replica-expiration-index, refresh-mv-restart
-        # and slow-seqno-hold are slow, run in separate CI step
+        # incident-70, crash-on-replica-expiration-index, pg-late-add-restart,
+        # refresh-mv-restart and slow-seqno-hold are slow, run in separate CI
+        # step
         # concurrent-connections is too flaky
-        # TODO: Reenable test-memory-limiter when database-issues/9502 is fixed
         if name in (
             "default",
             "test-concurrent-connections",
-            "test-memory-limiter",
         ):
             return
 
@@ -1752,6 +1753,91 @@ def workflow_sink_failure(c: Composition) -> None:
         ):
             c.up("clusterd1")
             c.run_testdrive_files("sink-failure/03-verify-data.td")
+
+
+def workflow_test_kafka_sink_incompatible_schema(c: Composition) -> None:
+    """A Kafka sink whose schema the registry rejects as incompatible must be
+    suspended. A sink that restarts or wedges can also show a single stall."""
+
+    with c.override(Testdrive(no_reset=True)):
+        c.up("materialized", "kafka", "schema-registry")
+
+        c.testdrive(dedent("""
+            > CREATE CONNECTION incompatible_kafka_conn
+              TO KAFKA (BROKER '${testdrive.kafka-addr}', SECURITY PROTOCOL PLAINTEXT)
+
+            > CREATE CONNECTION incompatible_csr_conn TO CONFLUENT SCHEMA REGISTRY (
+                URL '${testdrive.schema-registry-url}'
+              )
+
+            > CREATE TABLE incompatible_before (a text NOT NULL)
+
+            > INSERT INTO incompatible_before VALUES ('one')
+
+            > CREATE TABLE incompatible_after (b int NOT NULL)
+
+            > CREATE SINK incompatible_sink
+              IN CLUSTER quickstart
+              FROM incompatible_before
+              INTO KAFKA CONNECTION incompatible_kafka_conn (TOPIC 'testdrive-incompatible-sink-${testdrive.seed}')
+              FORMAT AVRO USING CONFLUENT SCHEMA REGISTRY CONNECTION incompatible_csr_conn
+              ENVELOPE DEBEZIUM
+
+            $ kafka-verify-data format=avro sink=materialize.public.incompatible_sink sort-messages=true
+            {"before": null, "after": {"row": {"a": "one"}}}
+
+            > ALTER SINK incompatible_sink SET FROM incompatible_after
+
+            > SELECT st.status, st.error LIKE '%incompatible with an earlier schema%'
+              FROM mz_sinks s JOIN mz_internal.mz_sink_statuses st ON s.id = st.id
+              WHERE s.name = 'incompatible_sink'
+            stalled true
+            """))
+
+        logs = c.invoke("logs", "materialized", capture=True)
+        assert re.search(
+            r"suspending \S+ because of: .*incompatible with an earlier schema",
+            logs.stdout,
+        ), "sink dataflow was not suspended after the schema incompatibility"
+
+        # The composition's sanity check rejects a sink left stalled.
+        c.testdrive("> DROP SINK incompatible_sink\n")
+
+
+def workflow_test_sink_restart_after_drop(c: Composition) -> None:
+    """Regression test for PER-19: a sink restarting after its drop crashed clusterd."""
+
+    c.up("materialized", "kafka", "clusterd1")
+
+    c.testdrive(dedent("""
+            > CREATE CLUSTER cluster1 REPLICAS (r1 (
+                STORAGECTL ADDRESSES ['clusterd1:2100'],
+                STORAGE ADDRESSES ['clusterd1:2103'],
+                COMPUTECTL ADDRESSES ['clusterd1:2101'],
+                COMPUTE ADDRESSES ['clusterd1:2102'],
+                WORKERS 2
+              ))
+            > CREATE CONNECTION kafka_conn
+              TO KAFKA (BROKER '${testdrive.kafka-addr}', SECURITY PROTOCOL PLAINTEXT)
+            > CREATE TABLE t (a text)
+
+            # Too large for a Kafka message, so the sink keeps failing and restarting.
+            > INSERT INTO t VALUES (repeat('x', 2000000))
+            > CREATE SINK snk FROM t
+              INTO KAFKA CONNECTION kafka_conn (TOPIC 'snk')
+              FORMAT JSON ENVELOPE DEBEZIUM
+            > SELECT status FROM mz_internal.mz_sink_statuses WHERE name = 'snk'
+            stalled
+
+            # Without its controller, a unified clusterd keeps restarting the sink
+            # and never hears that it was dropped.
+            > DROP CLUSTER REPLICA cluster1.r1
+            > DROP SINK snk
+            """))
+
+    # Shards are finalized every 5s, and the sink restarts 5s after each failure.
+    time.sleep(30)
+    assert c.is_running("clusterd1"), "clusterd1 crashed"
 
 
 def workflow_test_bootstrap_vars(c: Composition) -> None:
@@ -4897,14 +4983,14 @@ def workflow_test_drop_cluster_during_registered_peeks(c: Composition) -> None:
     exactly once.
 
     A bare scan of a table with no usable index becomes a `standard` slow-path
-    peek (`ExecuteSlowPathPeek`) registered with the coordinator; a constant
+    peek (`ExecuteSlowPathPeek`) registered in the peek registry; a constant
     query like `SELECT 1` (exercised by `workflow_test_drop_cluster_during_peeks`)
     is handled inline and never registered. When a concurrent `DROP CLUSTER`
-    makes the peek fail, the frontend owns the error end of statement logging
-    and the coordinator must defuse its own guard instead of emitting
-    `Aborted`. Two ends for one statement historically panicked and aborted
-    environmentd; today the duplicate is dropped at the sink with the warning
-    we assert on below.
+    makes the peek fail, its lifecycle owns the end of statement logging,
+    whether the registry's invalidation or the failed issue gets there first.
+    Two ends for one statement historically panicked and aborted environmentd;
+    today a duplicate is dropped at the sink with the warning we assert on
+    below.
 
     The fast-path variant of this race has a sub-millisecond window that brute
     force can't hit;
@@ -5018,24 +5104,28 @@ def workflow_test_drop_cluster_during_registered_peeks(c: Composition) -> None:
 def workflow_test_drop_cluster_during_registered_peeks_fast_path(
     c: Composition,
 ) -> None:
-    """Deterministically exercise the *fast-path* variant of the registered-peek
-    teardown race (slow-path variant:
-    `workflow_test_drop_cluster_during_registered_peeks`).
+    """DROP between frontend registration and issue must retire exactly once."""
+    registered_fast_peek_during_ddl(c, "drop-cluster")
 
-    A `PeekExisting` fast-path peek registers with the coordinator and only
-    *then* issues `client.peek()`; registration hands ownership of
-    end-of-execution logging to the coordinator. If a `DROP CLUSTER` lands in
-    that window, the teardown retires the pending peek and logs its end,
-    `client.peek()` fails, and the frontend's `UnregisterPeek` must be
-    a no-op. Historically the frontend ended the statement itself here, and
-    the double end panicked and aborted environmentd.
 
-    The window is a sub-millisecond cross-thread gap, so we make it
-    deterministic with the `peek_after_register_before_issue` failpoint: pause
-    a peek right after it registers, drop its cluster while it's parked, then
-    resume so `client.peek()` fails. Assert that environmentd survives and
-    that no duplicate end was logged.
-    """
+def workflow_test_cancel_during_registered_peeks_fast_path(c: Composition) -> None:
+    """Cancellation before issue must prevent a later successful peek."""
+    registered_fast_peek_during_ddl(c, "cancel")
+
+
+def workflow_test_apply_replacement_during_registered_peeks_fast_path(
+    c: Composition,
+) -> None:
+    """Replacing a materialized view keeps its old collection readable, so a
+    registered peek on it must still return its rows."""
+    registered_fast_peek_during_ddl(c, "apply-replacement")
+
+
+def registered_fast_peek_during_ddl(
+    c: Composition, action: Literal["drop-cluster", "cancel", "apply-replacement"]
+) -> None:
+    """Parks a fast-path peek between registration and issue, runs `action`,
+    and resumes the peek. Only `apply-replacement` lets the peek succeed."""
 
     failpoint = "peek_after_register_before_issue"
 
@@ -5055,26 +5145,32 @@ def workflow_test_drop_cluster_during_registered_peeks_fast_path(
         # The index makes `SELECT * FROM t` on `victim` a `PeekExisting` fast path
         # (without it the bare scan would be a `standard` slow-path dataflow).
         c.sql("CREATE INDEX victim_idx IN CLUSTER victim ON t (a)")
+        c.sql("CREATE MATERIALIZED VIEW mv AS SELECT a FROM t")
+        c.sql("CREATE INDEX victim_mv_idx IN CLUSTER victim ON mv (a)")
+        relation = "mv" if action == "apply-replacement" else "t"
 
         peeker_ready = Event()
         failpoint_armed = Event()
         peek_outcome: list[str] = []
+        peeker_pid: list[int] = []
 
         def peeker() -> None:
             try:
                 with c.sql_cursor() as cur:
                     cur.execute("SET auto_route_catalog_queries = false")
                     cur.execute("SET cluster = victim")
+                    cur.execute("SELECT pg_backend_pid()")
+                    pid_row = cur.fetchone()
+                    assert pid_row is not None
+                    peeker_pid.append(pid_row[0])
                     # We connect and configure *before* the failpoint is armed so
                     # that connection-setup peeks aren't caught by it.
                     peeker_ready.set()
                     failpoint_armed.wait()
-                    # `PeekExisting` fast path: this registers with the
-                    # coordinator and then parks at the failpoint before issuing
-                    # `client.peek()`. It fails once `victim` is dropped.
-                    cur.execute("SELECT * FROM t")
-                    cur.fetchall()
-                    peek_outcome.append("ok")
+                    # The local registration is visible to teardown, but the
+                    # compute instance has not received a peek yet.
+                    cur.execute(f"SELECT * FROM {relation}".encode())
+                    peek_outcome.append(f"ok: {len(cur.fetchall())} rows")
             except Exception as e:
                 peek_outcome.append(f"error: {e}")
 
@@ -5090,25 +5186,35 @@ def workflow_test_drop_cluster_during_registered_peeks_fast_path(
             control.execute(f"SET unsafe_failpoints = '{failpoint}=pause'")
             failpoint_armed.set()
             # Give the peeker time to issue its SELECT and park. It stays parked
-            # until we turn the failpoint off, so this only has to outlast plan +
-            # `RegisterPeek`, not race a narrow window.
+            # until we turn the failpoint off, so this only has to outlast
+            # planning and registration, not race a narrow window.
             time.sleep(5)
-            # Drop the cluster while the peek is parked: the coordinator retires
-            # the pending peek and logs its end of execution.
-            control.execute("DROP CLUSTER victim CASCADE")
-            # Resume the peek: `client.peek()` now fails (cluster gone) and the
-            # frontend asks the coordinator to retire the already-retired peek,
-            # which must be a no-op.
+            if action == "drop-cluster":
+                control.execute("DROP CLUSTER victim CASCADE")
+            elif action == "cancel":
+                control.execute("SELECT pg_cancel_backend(%s)", (peeker_pid[0],))
+                assert control.fetchone() == (True,)
+            else:
+                control.execute(
+                    "CREATE REPLACEMENT MATERIALIZED VIEW mv_r FOR mv AS SELECT a FROM t"
+                )
+                control.execute("ALTER MATERIALIZED VIEW mv APPLY REPLACEMENT mv_r")
+            # Retirement must prevent issue, and later cleanup must be a no-op.
             control.execute(f"SET unsafe_failpoints = '{failpoint}=off'")
 
         peek_thread.join(timeout=30)
 
-        # The parked peek must actually have failed on the dropped cluster;
-        # otherwise the race didn't happen and the test is silently vacuous.
         assert peek_outcome, "peeker thread did not finish"
-        assert peek_outcome[0].startswith(
-            "error"
-        ), f"expected the peek to fail on the dropped cluster, got: {peek_outcome[0]}"
+        if action == "apply-replacement":
+            assert (
+                peek_outcome[0] == "ok: 10 rows"
+            ), f"expected the peek to survive the replacement, got: {peek_outcome[0]}"
+        else:
+            # The parked peek must actually have failed on teardown;
+            # otherwise the race didn't happen and the test is silently vacuous.
+            assert peek_outcome[0].startswith(
+                "error"
+            ), f"expected the peek to fail on teardown, got: {peek_outcome[0]}"
 
         # A panic on the coordinator thread aborts the entire environmentd
         # process (src/ore/src/panic.rs); with no restart policy the container
@@ -7614,6 +7720,86 @@ def workflow_test_memory_limiter(c: Composition) -> None:
         c.kill("clusterd1")
 
 
+def workflow_test_memory_limiter_swap_size(c: Composition) -> None:
+    """
+    Test that the memory limiter enforces the heap limit the controller derives
+    from a swap-enabled replica size. test-memory-limiter passes `--heap-limit`
+    to an unorchestrated clusterd instead, skipping that derivation.
+    """
+
+    def swap_size(limit: str) -> dict[str, Any]:
+        # The heap limit is `memory_limit + disk_limit`, so twice `limit`.
+        return {
+            "workers": 1,
+            "scale": 1,
+            "credits_per_hour": "1",
+            "memory_limit": limit,
+            "disk_limit": limit,
+            "swap_enabled": True,
+        }
+
+    with c.override(
+        Materialized(
+            cluster_replica_size={
+                **cluster_replica_size_map(),
+                # Measured peak RSS: ~280 MB for an idle replica, ~1.26 GB for
+                # one hydrating the cross join below.
+                "swap,large": swap_size("2 GiB"),
+                # NOTE: ci_annotate_errors.py recognizes this replica's expected
+                # limiter exit by its 640 MiB heap limit.
+                "swap,small": swap_size("320 MiB"),
+            },
+            additional_system_parameter_defaults={
+                # Check often enough to catch the hydration peak.
+                "memory_limiter_interval": "100ms",
+            },
+        ),
+        Testdrive(no_reset=True),
+    ):
+        c.up("materialized", Service("testdrive", idle=True))
+
+        c.sql("""
+            CREATE CLUSTER large SIZE 'swap,large';
+            CREATE CLUSTER small SIZE 'swap,small';
+            CREATE TABLE t (i int, x text);
+            INSERT INTO t
+                SELECT generate_series, repeat('a', 100) FROM generate_series(1, 1000);
+            SET CLUSTER = large; SELECT * FROM t;
+            SET CLUSTER = small; SELECT * FROM t;
+            """)
+
+        def limiter_exits(cluster: str) -> int:
+            cluster_id = c.sql_query(
+                f"SELECT id FROM mz_clusters WHERE name = '{cluster}'"
+            )[0][0]
+            logs = c.invoke("logs", "materialized", capture=True, silent=True).stdout
+            return len(
+                re.findall(
+                    rf"cluster-{cluster_id}-replica-.*memory utilization exceeded configured limits",
+                    logs,
+                )
+            )
+
+        c.sql("""
+            CREATE MATERIALIZED VIEW mv_large IN CLUSTER large AS
+                SELECT t1.i i1, t1.x x1, t2.i i2, t2.x x2 FROM t t1, t t2;
+            """)
+        c.testdrive("> SELECT count(*) FROM mv_large\n1000000")
+        assert limiter_exits("large") == 0
+        assert limiter_exits("small") == 0, "idle replica exceeded its heap limit"
+
+        c.sql("""
+            CREATE MATERIALIZED VIEW mv_small IN CLUSTER small AS
+                SELECT t1.i i1, t1.x x1, t2.i i2, t2.x x2 FROM t t1, t t2;
+            """)
+        for _ in range(60):
+            if limiter_exits("small") > 0:
+                break
+            time.sleep(1)
+        else:
+            raise RuntimeError("memory limiter did not terminate the small replica")
+
+
 def workflow_test_paused_cluster_readhold_downgrade(c: Composition):
     """
     Test that in a paused cluster the read frontiers of indexes keep
@@ -7737,6 +7923,13 @@ def workflow_test_replica_reconnect_keeps_read_holds(c: Composition) -> None:
             SELECT a FROM t;
             """)
 
+        # The controller publishes the new index's frontiers asynchronously.
+        for _ in ui.timeout_loop(30):
+            if c.sql_query(query):
+                break
+        else:
+            raise AssertionError("frontiers for idx did not appear before pausing")
+
         # A paused replica stops reporting frontiers, so the index's write
         # frontier stays put. The controller times out the connection after
         # `grpc_client_http2_keep_alive_timeout` and reconnects, which must
@@ -7744,14 +7937,14 @@ def workflow_test_replica_reconnect_keeps_read_holds(c: Composition) -> None:
         connects_before = reconnects()
         c.pause("clusterd1")
         try:
-            deadline = time.time() + 30
-            while time.time() < deadline:
-                read, write = (int(f) for f in c.sql_query(query)[0])
+            for _ in ui.timeout_loop(30):
+                rows = c.sql_query(query)
+                assert rows, "frontiers for idx disappeared during the pause"
+                read, write = map(int, rows[0])
                 assert read <= write, (
                     f"read frontier of idx advanced to {read}, past its write"
                     f" frontier {write}, while its replica was reconnecting"
                 )
-                time.sleep(1)
             assert (
                 reconnects() > connects_before
             ), "the controller did not reconnect to the paused replica"

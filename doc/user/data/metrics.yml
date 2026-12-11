@@ -710,54 +710,6 @@ metrics:
   - stage
   source: src/timely-util/src/columnar/chunk/metrics.rs
   visibility: internal
-- name: mz_column_pager_budget_configured_bytes
-  help: Most-recently-configured total budget for the column-pager tiered policy.
-  source: src/timely-util/src/column_pager/metrics.rs
-  visibility: internal
-- name: mz_column_pager_budget_remaining_bytes
-  help: >-
-    Bytes the column-pager tiered policy currently has available for resident
-    columns.
-  source: src/timely-util/src/column_pager/metrics.rs
-  visibility: internal
-- name: mz_column_pager_paged_bytes_in_total
-  help: >-
-    Total uncompressed bytes handed to the pager for pageout, before any codec is
-    applied.
-  source: src/timely-util/src/column_pager/metrics.rs
-  visibility: internal
-- name: mz_column_pager_paged_bytes_out_total
-  help: Total on-storage bytes after codec / padding.
-  source: src/timely-util/src/column_pager/metrics.rs
-  visibility: internal
-- name: mz_column_pager_pagein_bytes_total
-  help: Total uncompressed bytes delivered by page-in.
-  source: src/timely-util/src/column_pager/metrics.rs
-  visibility: internal
-- name: mz_column_pager_pageins_total
-  help: Successful page-ins from `ColumnPager::take`.
-  source: src/timely-util/src/column_pager/metrics.rs
-  visibility: internal
-- name: mz_column_pager_pageouts_total
-  help: Pager decisions that paged the chunk out.
-  source: src/timely-util/src/column_pager/metrics.rs
-  visibility: internal
-- name: mz_column_pager_resident_released_bytes_total
-  help: Total bytes returned to the budget by ticket drops.
-  source: src/timely-util/src/column_pager/metrics.rs
-  visibility: internal
-- name: mz_column_pager_resident_released_total
-  help: Resident-ticket drops returning budget.
-  source: src/timely-util/src/column_pager/metrics.rs
-  visibility: internal
-- name: mz_column_pager_skip_bytes_total
-  help: Total bytes kept resident by skip decisions.
-  source: src/timely-util/src/column_pager/metrics.rs
-  visibility: internal
-- name: mz_column_pager_skip_decisions_total
-  help: Pager decisions that kept the chunk resident.
-  source: src/timely-util/src/column_pager/metrics.rs
-  visibility: internal
 - name: mz_column_pool_admissions_budget_total
   help: >-
     Evicted chunks re-admitted to compressed-but-resident by an admitting read out
@@ -1304,6 +1256,30 @@ metrics:
   - respond_immediately
   source: src/adapter/src/metrics.rs
   visibility: internal
+- name: mz_environment_active_generation
+  help: "The deployment generation each Materialize environment serves: the one the operator last promoted, from the resource's status.activeGeneration. During a rollout it is the older generation until the new one is promoted. The generation label carries the same number, so it joins to the generation in a pod's name. Only the operator replica holding the leadership lease reports it."
+  labels:
+  - environment_id
+  - environment_name
+  - environment_namespace
+  - generation
+  source: src/orchestratord/src/metrics.rs
+  visibility: public
+  tags:
+  - environment
+- name: mz_environment_info
+  help: >-
+    Maps Materialize environment IDs to the environment's name and the namespace of
+    its Materialize resource. Constant 1. Only the operator replica holding the
+    leadership lease reports it.
+  labels:
+  - environment_id
+  - environment_name
+  - environment_namespace
+  source: src/orchestratord/src/metrics.rs
+  visibility: public
+  tags:
+  - environment
 - name: mz_frontend_transaction_completions_total
   help: Read-only transaction completion attempts owned by the session.
   source: src/adapter/src/metrics.rs
@@ -2577,6 +2553,22 @@ metrics:
   - step
   source: src/persist-client/src/internal/metrics.rs
   visibility: internal
+- name: mz_persist_gc_tombstone_deleted_blobs
+  help: >-
+    count of blobs GC deleted from dropped (tombstone) shards, by who requested the
+    GC
+  labels:
+  - caller
+  source: src/persist-client/src/internal/metrics.rs
+  visibility: internal
+- name: mz_persist_gc_tombstone_deleted_bytes
+  help: >-
+    total size of blobs GC deleted from dropped (tombstone) shards, by who
+    requested the GC
+  labels:
+  - caller
+  source: src/persist-client/src/internal/metrics.rs
+  visibility: internal
 - name: mz_persist_inline_part_commit_bytes
   help: total size of of inline parts committed to state
   source: src/persist-client/src/internal/metrics.rs
@@ -3592,6 +3584,14 @@ metrics:
   - source_id
   - table_name
   source: src/storage/src/metrics/source/postgres.rs
+  visibility: internal
+- name: mz_query_policy_queries_total
+  help: >-
+    Queries rejected by an enforced query policy or only warned by observe-only
+    policies. Each query is counted once.
+  labels:
+  - outcome
+  source: src/adapter/src/metrics.rs
   visibility: internal
 - name: mz_query_total
   help: The total number of queries issued of the given type since process start.

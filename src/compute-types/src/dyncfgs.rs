@@ -109,9 +109,6 @@ pub const ENABLE_COLUMNAR_ACCUMULABLE_DIFF: Config<bool> = Config::new(
 /// address space and spawns its spill threads. Turning the gates back off
 /// stops retuning but does not tear the installed pool down.
 ///
-/// It additionally enables the process-global column pager, which storage's
-/// paged upsert stash draws from, so it is not exclusive to the arrange path.
-///
 /// Off by default, even when the batcher path itself is on, so the
 /// no-pressure case stays a pure resident operation. Tune the budget via
 /// [`COLUMN_PAGED_BATCHER_BUDGET_FRACTION`].
@@ -180,12 +177,10 @@ pub const COLUMN_CHUNK_COMPRESS_MIN_DEPTH: Config<u32> = Config::new(
     ParameterScope::Replica,
 );
 
-/// Resident-bytes budget fraction for chunk spilling. Two consumers read
-/// it: the column pager's tiered policy multiplies it against the
-/// announced memory limit, and the buffer pool (`mz_ore::pool`)
-/// multiplies it against physical RAM, since a resident budget must
-/// derive from memory that can be resident and the announced limit
-/// includes swap on swap-provisioned nodes.
+/// Resident-bytes budget fraction for chunk spilling. The buffer pool
+/// (`mz_ore::pool`) multiplies it against physical RAM, since a resident
+/// budget must derive from memory that can be resident and the announced
+/// limit includes swap on swap-provisioned nodes.
 ///
 /// The default of `0.20` is the budget the chunked upsert-v2 stash ran with
 /// in production on swap-provisioned replicas. Set lower to spill more
@@ -197,8 +192,7 @@ pub const COLUMN_PAGED_BATCHER_BUDGET_FRACTION: Config<f64> = Config::new(
     "column_paged_batcher_budget_fraction",
     0.2,
     "Budget fraction for chunk spilling: the buffer pool multiplies it against physical \
-     RAM and the column pager's tiered policy against the announced memory limit. \
-     Total pool budget = max(ram * fraction, 128 MiB).",
+     RAM. Total pool budget = max(ram * fraction, 128 MiB).",
     ParameterScope::Replica,
 );
 
@@ -224,44 +218,6 @@ pub const COLUMN_PAGED_BATCHER_SPILL_WORKER_FRACTION: Config<f64> = Config::new(
     "Buffer-pool spill threads for off-worker eviction I/O, as a fraction of the process's \
      timely workers, rounded down to a power of two and at least 1; 0 evicts inline on the \
      caller.",
-    ParameterScope::Replica,
-);
-
-/// Compress chunks the column-paged batcher spills, using lz4. Only
-/// meaningful when [`ENABLE_COLUMN_PAGED_BATCHER_SPILL`] is `true`; the codec
-/// is applied on the pageout path and reversed on page-in. Trades CPU for a
-/// smaller on-storage (and, for the swap backend, resident) footprint.
-///
-/// Off by default so the spill path's cost stays a pure copy until compression
-/// is shown to pay for itself on the target workload.
-pub const COLUMN_PAGED_BATCHER_LZ4: Config<bool> = Config::new(
-    "column_paged_batcher_lz4",
-    false,
-    "Compress column-paged batcher chunks with lz4 on the spill path. Only meaningful when \
-     `enable_column_paged_batcher_spill = true`.",
-    ParameterScope::Replica,
-);
-
-/// Proactively evict the column-paged batcher's lz4-compressed spill chunks
-/// from RSS via `MADV_PAGEOUT` when spilling to the swap backend. Only
-/// meaningful when [`COLUMN_PAGED_BATCHER_LZ4`] is `true` and the active
-/// backend is swap (no scratch directory): on that path the compressed bytes
-/// stay resident in the process address space and currently receive no madvise
-/// at all, so the kernel reclaims them only lazily under LRU pressure.
-/// `MADV_PAGEOUT` instead swaps them out eagerly at spill time, holding RSS at
-/// the budget rather than letting it drift up to the pressure cliff. A later
-/// page-in re-faults the pages — cheap because lz4 shrank the byte volume,
-/// which is what makes eager eviction pay off on this path.
-///
-/// Off by default: the eager-reclaim syscall is the one kernel interaction the
-/// pager design singled out as risky, so it stays gated until proven on the
-/// target workload.
-pub const COLUMN_PAGED_BATCHER_SWAP_PAGEOUT: Config<bool> = Config::new(
-    "column_paged_batcher_swap_pageout",
-    false,
-    "Eagerly evict the column-paged batcher's lz4-compressed swap-backend spill chunks from RSS \
-     via `MADV_PAGEOUT` (they otherwise receive no madvise and are reclaimed only lazily). Only \
-     meaningful when `column_paged_batcher_lz4 = true` and the swap backend is active.",
     ParameterScope::Replica,
 );
 
@@ -366,6 +322,25 @@ pub const ENABLE_CORRECTION_V2_SPILL: Config<bool> = Config::new(
     false,
     "Allow the MV sink correction V2 buffer's chunk bodies to spill to the process buffer pool \
      under memory pressure.",
+    ParameterScope::Replica,
+);
+
+/// The youngest correction V2 chunk generation whose spilled bodies are
+/// lz4-compressed in the buffer pool. MV sinks take it in place of
+/// [`COLUMN_CHUNK_COMPRESS_MIN_DEPTH`], so tuning one leaves the other's
+/// consumers alone. Applies to chunks minted after the next configuration tick.
+///
+/// Compression trades CPU for pool bytes, and that trade differs by replica.
+/// Hydrating an MV over `SELECT * FROM lineitem` (TPC-H SF30) on a 2-worker
+/// replica whose memory nearly fit the correction buffer took 714 s at depth 1
+/// and 533 s with compression off, the uncompressed run peaking 4.5 GiB higher
+/// in RSS. Larger replicas were not measured.
+pub const CORRECTION_V2_COMPRESS_MIN_DEPTH: Config<u32> = Config::new(
+    "compute_correction_v2_compress_min_depth",
+    1,
+    "The youngest MV sink correction chunk generation whose spilled bodies are \
+     lz4-compressed in the buffer pool; younger generations store uncompressed. \
+     0 compresses every spilled body.",
     ParameterScope::Replica,
 );
 
@@ -867,6 +842,7 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&CORRECTION_V2_CHAIN_PROPORTIONALITY)
         .add(&CORRECTION_V2_CHUNK_SIZE)
         .add(&ENABLE_CORRECTION_V2_SPILL)
+        .add(&CORRECTION_V2_COMPRESS_MIN_DEPTH)
         .add(&TEMPORAL_BUCKETING_SUMMARY)
         .add(&LINEAR_JOIN_YIELDING)
         .add(&ENABLE_LGALLOC)
@@ -919,8 +895,6 @@ pub fn all_dyncfgs(configs: ConfigSet) -> ConfigSet {
         .add(&COLUMN_PAGED_BATCHER_FILE_RELEASE_INTERVAL)
         .add(&COLUMN_PAGED_BATCHER_FILE_RELEASE_BYTES)
         .add(&COLUMN_PAGED_BATCHER_BUDGET_FRACTION)
-        .add(&COLUMN_PAGED_BATCHER_LZ4)
-        .add(&COLUMN_PAGED_BATCHER_SWAP_PAGEOUT)
         .add(&COLUMN_PAGED_BATCHER_SPILL_WORKER_FRACTION)
         .add(&COLUMN_PAGED_BATCHER_EAGER_BACKING)
         .add(&COLUMN_PAGED_BATCHER_POOL_RSS_TARGET_FRACTION)

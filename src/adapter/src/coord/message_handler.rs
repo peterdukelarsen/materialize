@@ -43,8 +43,8 @@ use crate::active_compute_sink::{ActiveComputeSink, ActiveComputeSinkRetireReaso
 use crate::catalog::BuiltinTableUpdate;
 use crate::command::Command;
 use crate::coord::{
-    AlterConnectionValidationReady, ArrangementSizeRecord, ClusterReplicaStatuses, Coordinator,
-    CreateConnectionValidationReady, Message, PurifiedStatementReady, WatchSetResponse,
+    ArrangementSizeRecord, ClusterReplicaStatuses, Coordinator, Message, PurifiedStatementReady,
+    WatchSetResponse,
 };
 use crate::telemetry::{EventDetails, SegmentClientExt};
 use crate::{AdapterError, AdapterNotice};
@@ -103,16 +103,6 @@ impl Coordinator {
             }
             Message::PurifiedStatementReady(ready) => {
                 self.message_purified_statement_ready(ready)
-                    .boxed_local()
-                    .await
-            }
-            Message::CreateConnectionValidationReady(ready) => {
-                self.message_create_connection_validation_ready(ready)
-                    .boxed_local()
-                    .await
-            }
-            Message::AlterConnectionValidationReady(ready) => {
-                self.message_alter_connection_validation_ready(ready)
                     .boxed_local()
                     .await
             }
@@ -718,8 +708,10 @@ impl Coordinator {
     async fn message_controller(&mut self, message: ControllerResponse) {
         event!(Level::TRACE, message = format!("{:?}", message));
         match message {
-            ControllerResponse::PeekNotification(uuid, response, otel_ctx) => {
-                self.handle_peek_notification(uuid, response, otel_ctx);
+            ControllerResponse::PeekNotification(uuid, _, _) => {
+                // The adapter issues every peek with a lifecycle, which
+                // receives the notification in place of the coordinator.
+                soft_panic_or_log!("unexpected notification for peek {uuid}");
             }
             ControllerResponse::SubscribeResponse(sink_id, response) => {
                 if let Some(ActiveComputeSink::Subscribe(active_subscribe)) =
@@ -894,92 +886,6 @@ impl Coordinator {
             }
             Err(e) => ctx.retire(Err(e)),
         }
-    }
-
-    #[mz_ore::instrument(level = "debug")]
-    async fn message_create_connection_validation_ready(
-        &mut self,
-        CreateConnectionValidationReady {
-            mut ctx,
-            result,
-            connection_id,
-            connection_gid,
-            mut plan_validity,
-            otel_ctx,
-            resolved_ids,
-        }: CreateConnectionValidationReady,
-    ) {
-        otel_ctx.attach_as_parent();
-
-        // Ensure that all dependencies still exist after validation, as a
-        // `DROP SECRET` may have sneaked in.
-        //
-        // WARNING: If we support `ALTER SECRET`, we'll need to also check
-        // for connectors that were altered while we were purifying.
-        if let Err(e) = plan_validity.check(self.catalog()) {
-            if self.secrets_controller.delete(connection_id).await.is_ok() {
-                self.caching_secrets_reader.invalidate(connection_id);
-            }
-            return ctx.retire(Err(e));
-        }
-
-        let plan = match result {
-            Ok(ok) => ok,
-            Err(e) => {
-                if self.secrets_controller.delete(connection_id).await.is_ok() {
-                    self.caching_secrets_reader.invalidate(connection_id);
-                }
-                return ctx.retire(Err(e));
-            }
-        };
-
-        let result = self
-            .sequence_create_connection_stage_finish(
-                &mut ctx,
-                connection_id,
-                connection_gid,
-                plan,
-                resolved_ids,
-            )
-            .await;
-        ctx.retire(result);
-    }
-
-    #[mz_ore::instrument(level = "debug")]
-    async fn message_alter_connection_validation_ready(
-        &mut self,
-        AlterConnectionValidationReady {
-            mut ctx,
-            result,
-            connection_id,
-            connection_gid: _,
-            mut plan_validity,
-            otel_ctx,
-            resolved_ids: _,
-        }: AlterConnectionValidationReady,
-    ) {
-        otel_ctx.attach_as_parent();
-
-        // Ensure that all dependencies still exist after validation, as a
-        // `DROP SECRET` may have sneaked in.
-        //
-        // WARNING: If we support `ALTER SECRET`, we'll need to also check
-        // for connectors that were altered while we were purifying.
-        if let Err(e) = plan_validity.check(self.catalog()) {
-            return ctx.retire(Err(e));
-        }
-
-        let conn = match result {
-            Ok(ok) => ok,
-            Err(e) => {
-                return ctx.retire(Err(e));
-            }
-        };
-
-        let result = self
-            .sequence_alter_connection_stage_finish(ctx.session_mut(), connection_id, conn)
-            .await;
-        ctx.retire(result);
     }
 
     #[mz_ore::instrument(level = "debug")]

@@ -19,6 +19,7 @@ import {
   Flex,
   FormControl,
   FormErrorMessage,
+  FormHelperText,
   FormLabel,
   Grid,
   HStack,
@@ -35,7 +36,7 @@ import {
 } from "@chakra-ui/react";
 import { useAtomValue } from "jotai";
 import React from "react";
-import { useForm, UseFormRegisterReturn } from "react-hook-form";
+import { useController, useForm, UseFormRegisterReturn } from "react-hook-form";
 
 import {
   CreatedSupportTicket,
@@ -58,24 +59,52 @@ import {
 } from "~/store/environments";
 import { MaterializeTheme } from "~/theme";
 
+import { AttachFilesStatus } from "./AttachFilesStatus";
+import { AttachmentPicker } from "./AttachmentPicker";
 import { EXTERNAL_LINK_PROPS } from "./externalLink";
 import { useCreateSupportTicket, useSupportOrganizations } from "./queries";
 import { SegmentedControl, SegmentOption } from "./SegmentedControl";
 import {
+  attachmentError,
   buildCreateTicketRequest,
   buildTicketTargets,
   defaultTicketTarget,
   ENVIRONMENT_OPTIONS,
-  isUnchangedTemplate,
-  OUTAGE_TEMPLATE,
+  OUTAGE_DESCRIPTION_PLACEHOLDER,
   SEVERITY_OPTIONS,
+  TICKET_DESCRIPTION_PLACEHOLDER,
   TICKET_SEVERITY_OPTIONS,
-  TICKET_TEMPLATE,
   TicketFormValues,
   TicketSeverity,
 } from "./ticketForm";
 
 type CreateTicketMutation = ReturnType<typeof useCreateSupportTicket>;
+
+/**
+ * How to share files after the ticket is open: more than the form takes, or
+ * if adding them failed. Intercom limits incoming email to 20 MB in total.
+ */
+const FilesNote = () => {
+  const { colors } = useTheme<MaterializeTheme>();
+  return (
+    <Text
+      textStyle="text-small"
+      color={colors.foreground.secondary}
+      data-testid="support-ticket-files-note"
+    >
+      <Text as="span" fontWeight="600" color={colors.foreground.primary}>
+        Need to share more files?
+      </Text>{" "}
+      Reply to the confirmation email (up to 20 MB in total) or open the ticket
+      in the{" "}
+      <TextLink href={HELP_CENTER_TICKETS_URL} isExternal>
+        Help Center ↗
+      </TextLink>
+      . Please make sure they don&apos;t include passwords, credentials, or
+      other sensitive data.
+    </Text>
+  );
+};
 
 /** Context the console knows, attached so the customer doesn't retype it. */
 const useTicketContext = () => {
@@ -144,9 +173,6 @@ const SeverityCard = ({
   );
 };
 
-/** One button of a segmented control, backed by a native radio input. */
-type TicketDetails = { label: string; value: React.ReactNode }[];
-
 const NewTicketForm = ({
   organizationId,
   organizationName,
@@ -168,19 +194,32 @@ const NewTicketForm = ({
   const supportOrganizations = useSupportOrganizations();
   // One choice per organization and active region.
   const targets = buildTicketTargets(supportOrganizations.data ?? [], signedIn);
-  const template = isOutage ? OUTAGE_TEMPLATE : TICKET_TEMPLATE;
-  const { register, handleSubmit, formState, watch } =
+  const descriptionPlaceholder = isOutage
+    ? OUTAGE_DESCRIPTION_PLACEHOLDER
+    : TICKET_DESCRIPTION_PLACEHOLDER;
+  const { register, handleSubmit, formState, watch, control, setValue } =
     useForm<TicketFormValues>({
       mode: "onTouched",
       defaultValues: {
         title: "",
         severity: isOutage ? "urgent" : "normal",
         environmentType: "production",
-        description: template,
+        description: "",
         target: defaultTicketTarget(targets, signedIn)?.key ?? "",
+        files: [],
       },
     });
   const { errors } = formState;
+  // Checked like the other fields, so the ticket waits until the files can go
+  // with it.
+  const filesField = useController({
+    control,
+    name: "files",
+    rules: { validate: (files) => attachmentError(files) ?? true },
+  });
+  // Picked files that may repeat earlier ones join the form once their
+  // contents are compared; the ticket waits for them.
+  const [checkingFiles, setCheckingFiles] = React.useState(false);
   const severity = watch("severity");
   const environmentType = watch("environmentType");
   const targetKey = watch("target");
@@ -192,58 +231,37 @@ const NewTicketForm = ({
     targets.find(({ key }) => key === targetKey) ??
     defaultTicketTarget(targets, signedIn);
 
-  // The global API always adds the org ID (and the user's email).
-  const sentDetails: TicketDetails = [];
-  if (target) {
-    sentDetails.push({
-      label: "Organization",
-      value: (
-        <>
-          {target.organizationName}{" "}
-          <Text
-            as="span"
-            textStyle="monospace"
-            fontSize="xs"
-            color={colors.foreground.secondary}
-          >
-            {target.organizationId}
-          </Text>
-        </>
-      ),
-    });
-    if (target.region) {
-      sentDetails.push({ label: "Region", value: target.region });
-    }
-    if (target.environmentVersion) {
-      sentDetails.push({
-        label: "Version",
-        value: (
-          <Text as="span" textStyle="monospace" fontSize="xs">
-            {target.environmentVersion}
-          </Text>
-        ),
-      });
-    }
-  }
-
-  const onSubmit = (values: TicketFormValues) =>
-    submit.mutate(
-      buildCreateTicketRequest(
+  const onSubmit = ({ files, ...values }: TicketFormValues) => {
+    // The files are added once the ticket is open, even if the drawer has
+    // closed by then.
+    submit.mutate({
+      request: buildCreateTicketRequest(
         // Outages are always about production.
         isOutage
           ? { ...values, severity: "urgent", environmentType: "production" }
           : values,
         target,
       ),
-    );
+      files,
+    });
+  };
 
   return (
     <Flex
       as="form"
-      onSubmit={handleSubmit(onSubmit)}
+      onSubmit={(event) => {
+        if (checkingFiles) {
+          event.preventDefault();
+          return;
+        }
+        void handleSubmit(onSubmit)(event);
+      }}
       noValidate
       direction="column"
-      height="100%"
+      // Fills what the header leaves, so the body scrolls and the footer
+      // stays in view. With height="100%" the footer sits below the viewport.
+      flex="1"
+      minHeight="0"
     >
       <DrawerBody px="5" py="4">
         <VStack spacing="4" align="stretch">
@@ -323,6 +341,11 @@ const NewTicketForm = ({
                   </option>
                 ))}
               </SimpleSelect>
+              <FormHelperText>
+                {
+                  "Response times vary by organization\u2019s support agreement."
+                }
+              </FormHelperText>
             </FormControl>
           )}
 
@@ -345,7 +368,7 @@ const NewTicketForm = ({
           )}
 
           <Box as="fieldset">
-            <FieldLabel>Environment</FieldLabel>
+            <FieldLabel>Workload type</FieldLabel>
             {isOutage ? (
               // Anyone reporting an outage is reporting it in production.
               <Text
@@ -390,17 +413,18 @@ const NewTicketForm = ({
             <FormLabel fontWeight="600">What happened?</FormLabel>
             <Textarea
               {...register("description", {
-                // Neither empty nor just the template.
                 validate: (value) =>
-                  (value.trim().length > 0 &&
-                    !isUnchangedTemplate(value, template)) ||
-                  "Describe what happened.",
+                  value.trim().length > 0 || "Describe what happened.",
                 maxLength: {
                   value: 10000,
                   message: "Keep the description under 10,000 characters.",
                 },
               })}
+              placeholder={descriptionPlaceholder}
+              variant={errors.description ? "error" : "default"}
               rows={6}
+              minH="9.5rem"
+              lineHeight="1.4"
               resize="vertical"
             />
             <FormErrorMessage>{errors.description?.message}</FormErrorMessage>
@@ -425,41 +449,16 @@ const NewTicketForm = ({
             </Text>
           )}
 
-          {sentDetails.length > 0 && (
-            <Box
-              as="section"
-              aria-label="Sent with your ticket"
-              borderWidth="1px"
-              borderColor={colors.border.primary}
-              borderRadius="lg"
-              bg={colors.background.secondary}
-            >
-              <Text textStyle="text-ui-med" fontWeight="600" px="3" py="2.5">
-                Sent with your ticket
-              </Text>
-              <Grid
-                as="dl"
-                templateColumns="132px minmax(0, 1fr)"
-                columnGap="3"
-                rowGap="1.5"
-                px="3"
-                pb="3"
-                textStyle="text-small"
-                data-testid="support-ticket-context"
-              >
-                {sentDetails.map((detail) => (
-                  <React.Fragment key={detail.label}>
-                    <Text as="dt" color={colors.foreground.secondary}>
-                      {detail.label}
-                    </Text>
-                    <Text as="dd" minWidth="0" overflowWrap="anywhere">
-                      {detail.value}
-                    </Text>
-                  </React.Fragment>
-                ))}
-              </Grid>
-            </Box>
-          )}
+          <AttachmentPicker
+            files={filesField.field.value}
+            error={errors.files?.message}
+            isDisabled={submit.isPending}
+            // The hidden input is never touched, so check on every change.
+            onChange={(files) =>
+              setValue("files", files, { shouldValidate: true })
+            }
+            onCheckingChange={setCheckingFiles}
+          />
         </VStack>
       </DrawerBody>
       <DrawerFooter
@@ -472,7 +471,11 @@ const NewTicketForm = ({
         <Button variant="secondary" onClick={onClose}>
           Cancel
         </Button>
-        <Button type="submit" variant="primary" isLoading={submit.isPending}>
+        <Button
+          type="submit"
+          variant="primary"
+          isLoading={submit.isPending || checkingFiles}
+        >
           {isOutage ? "Report outage" : "Open ticket"}
         </Button>
       </DrawerFooter>
@@ -586,8 +589,18 @@ const TicketSent = ({
                     request.severity,
                   )} response target in your support plan.`}
             </ListItem>
-            <ListItem>Replies arrive by email and in Help Center.</ListItem>
+            <ListItem>
+              Replies arrive by email and in the Messenger. You can also reply
+              to tickets, track their status, and view tickets from others in
+              your organization in the{" "}
+              <TextLink href={HELP_CENTER_TICKETS_URL} isExternal>
+                Help Center
+              </TextLink>
+              .
+            </ListItem>
           </OrderedList>
+          <AttachFilesStatus ticketId={ticket.id} />
+          <FilesNote />
         </VStack>
 
         <HStack spacing="2" flexWrap="wrap">
@@ -653,9 +666,10 @@ export const NewSupportTicketDrawer = ({
   // The Messenger launcher floats over the drawer's footer buttons.
   useHideIntercomLauncher(isOpen);
   const submit = useCreateSupportTicket();
+  const startOver = () => submit.reset();
   const sent =
     submit.isSuccess && submit.variables
-      ? { ticket: submit.data, request: submit.variables }
+      ? { ticket: submit.data, request: submit.variables.request }
       : null;
 
   return (
@@ -663,7 +677,7 @@ export const NewSupportTicketDrawer = ({
       isOpen={isOpen}
       onClose={onClose}
       // Start over the next time it opens.
-      onCloseComplete={() => submit.reset()}
+      onCloseComplete={startOver}
       placement="right"
       size="md"
     >
@@ -700,7 +714,7 @@ export const NewSupportTicketDrawer = ({
               request={sent.request}
               signedInOrganizationId={organizationId}
               onReportOutage={() => {
-                submit.reset();
+                startOver();
                 onReportOutage();
               }}
               onClose={onClose}
@@ -714,7 +728,7 @@ export const NewSupportTicketDrawer = ({
               isOutage={isOutage}
               submit={submit}
               onReportOutage={() => {
-                submit.reset();
+                startOver();
                 onReportOutage();
               }}
               onClose={onClose}

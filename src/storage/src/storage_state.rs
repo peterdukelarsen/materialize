@@ -81,6 +81,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use differential_dataflow::lattice::Lattice;
 use fail::fail_point;
 use mz_ore::now::NowFn;
 use mz_ore::soft_assert_or_log;
@@ -97,7 +98,10 @@ use mz_storage_types::AlterCompatible;
 use mz_storage_types::configuration::StorageConfiguration;
 use mz_storage_types::connections::ConnectionContext;
 use mz_storage_types::controller::CollectionMetadata;
-use mz_storage_types::dyncfgs::STORAGE_SERVER_MAINTENANCE_INTERVAL;
+use mz_storage_types::dyncfgs::{
+    STORAGE_SERVER_MAINTENANCE_INTERVAL, STORAGE_SUSPEND_AND_RESTART_DELAY,
+    STORAGE_SUSPEND_AND_RESTART_MAX_DELAY,
+};
 use mz_storage_types::oneshot_sources::OneshotIngestionDescription;
 use mz_storage_types::sinks::StorageSinkDesc;
 use mz_storage_types::sources::IngestionDescription;
@@ -110,7 +114,7 @@ use timely::worker::Worker as TimelyWorker;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 use uuid::Uuid;
 
 use crate::internal_control::{
@@ -120,8 +124,10 @@ use crate::internal_control::{
 use crate::metrics::StorageMetrics;
 use crate::statistics::{AggregatedStatistics, SinkStatistics, SourceStatistics};
 use crate::storage_state::async_storage_worker::{AsyncStorageWorker, AsyncStorageWorkerResponse};
+use crate::storage_state::restart_backoff::RestartBackoff;
 
 pub mod async_storage_worker;
+mod restart_backoff;
 
 type CommandReceiver = mpsc::UnboundedReceiver<StorageCommand>;
 type ResponseSender = mpsc::UnboundedSender<StorageResponse>;
@@ -269,6 +275,8 @@ impl StorageState {
             persist_clients,
             txns_ctx,
             sink_tokens: BTreeMap::new(),
+            rendered_dataflows: 0,
+            dataflow_epochs: BTreeMap::new(),
             sink_write_frontiers: BTreeMap::new(),
             dropped_ids: Vec::new(),
             aggregated_statistics: AggregatedStatistics::new(
@@ -283,6 +291,7 @@ impl StorageState {
             read_only_tx,
             read_only_rx,
             async_worker,
+            restart_backoff: Default::default(),
             storage_configuration,
             dataflow_parameters: DataflowParameters::new(
                 shared_rocksdb_write_buffer_manager,
@@ -337,6 +346,11 @@ pub struct StorageState {
     /// NB: The type of the tokens must not be changed to something other than `PressOnDropButton`
     /// to prevent usage of custom shutdown tokens that are tricky to get right.
     pub sink_tokens: BTreeMap<GlobalId, Vec<PressOnDropButton>>,
+    /// The number of dataflows rendered so far, equal on all workers because they render in the
+    /// order of the sequenced internal commands.
+    pub rendered_dataflows: u64,
+    /// The epoch of the current rendering of each dataflow.
+    pub dataflow_epochs: BTreeMap<GlobalId, u64>,
     /// Frontier of sink writes (all subsequent writes will be at times at or
     /// equal to this frontier)
     pub sink_write_frontiers: BTreeMap<GlobalId, Rc<RefCell<Antichain<Timestamp>>>>,
@@ -389,6 +403,9 @@ pub struct StorageState {
     /// the timely main loop cannot do.
     pub async_worker: AsyncStorageWorker<mz_repr::Timestamp>,
 
+    /// Used on worker 0 only, which is the worker that requests restarts.
+    restart_backoff: RestartBackoff,
+
     /// Configuration for source and sink connections.
     pub storage_configuration: StorageConfiguration,
     /// Dynamically configurable parameters that control how dataflows are rendered.
@@ -404,6 +421,13 @@ pub struct StorageState {
 }
 
 impl StorageState {
+    /// Starts the epoch of a new rendering of the dataflow for `id` and returns it.
+    pub fn next_dataflow_epoch(&mut self, id: GlobalId) -> u64 {
+        self.rendered_dataflows += 1;
+        self.dataflow_epochs.insert(id, self.rendered_dataflows);
+        self.rendered_dataflows
+    }
+
     /// Return an error handler that triggers a suspend and restart of the corresponding storage
     /// dataflow.
     pub fn error_handler(&self, context: &'static str, id: GlobalId) -> ErrorHandler {
@@ -414,6 +438,33 @@ impl StorageState {
                 reason: format!("{context}: {e:#}"),
             })
         })
+    }
+
+    /// Restarts the torn down source or sink `id`, after a delay if the restart backoff is on.
+    fn restart_with_backoff(&mut self, id: GlobalId) {
+        let config = self.storage_configuration.config_set();
+        let base = STORAGE_SUSPEND_AND_RESTART_DELAY.get(config);
+        let max = STORAGE_SUSPEND_AND_RESTART_MAX_DELAY.get(config);
+        let now = Instant::now();
+        let delay = self.restart_backoff.halt(id, now, base, max);
+        if delay.is_zero() {
+            self.restart(id);
+            return;
+        }
+        info!("deferring restart of {id} by {delay:?}");
+        let epoch = self.dataflow_epochs.get(&id).copied();
+        self.async_worker.schedule_restart(id, epoch, now + delay);
+    }
+
+    /// Requests fresh frontiers for the source or sink `id`, which re-renders its dataflow.
+    fn restart(&self, id: GlobalId) {
+        if let Some(description) = self.ingestions.get(&id) {
+            self.async_worker
+                .update_ingestion_frontiers(id, description.clone());
+        } else if let Some(description) = self.exports.get(&id) {
+            self.async_worker
+                .update_sink_frontiers(id, description.clone());
+        }
     }
 }
 
@@ -609,7 +660,23 @@ impl<'w> Worker<'w> {
                     },
                 );
             }
-            AsyncStorageWorkerResponse::ExportFrontiersUpdated { id, description } => {
+            AsyncStorageWorkerResponse::ExportUpperFetched { id, upper } => {
+                let Some(mut description) = self.storage_state.exports.get(&id).cloned() else {
+                    return;
+                };
+                // Choose an as-of frontier for this execution of the sink. If the write frontier
+                // of the sink is strictly larger than its read hold, it must have at least written
+                // out its snapshot, and we can skip reading it; otherwise assume we may have to
+                // replay from the beginning.
+                let mut as_of = Antichain::from_iter(
+                    upper
+                        .iter()
+                        .map(|t| t.step_back().unwrap_or_else(Timestamp::minimum)),
+                );
+                as_of.join_assign(&description.as_of);
+                description.with_snapshot = description.with_snapshot
+                    && !PartialOrder::less_than(&description.as_of, &upper);
+                description.as_of = as_of;
                 self.storage_state
                     .internal_cmd_tx
                     .send(InternalStorageCommand::RunSinkDataflow(id, description));
@@ -618,6 +685,12 @@ impl<'w> Worker<'w> {
                 self.storage_state
                     .internal_cmd_tx
                     .send(InternalStorageCommand::DropDataflow(vec![id]));
+            }
+            AsyncStorageWorkerResponse::RestartDue(id, epoch) => {
+                // A different epoch means the dataflow was rendered anew or dropped in between.
+                if self.storage_state.dataflow_epochs.get(&id).copied() == epoch {
+                    self.storage_state.restart(id);
+                }
             }
         }
     }
@@ -661,17 +734,14 @@ impl<'w> Worker<'w> {
                                 .aggregated_statistics
                                 .advance_global_epoch(*id);
                         }
-                        self.storage_state
-                            .async_worker
-                            .update_ingestion_frontiers(id, ingestion_description);
+                        self.storage_state.restart_with_backoff(id);
                     }
 
                     // Continue with other commands.
                     return;
                 }
 
-                let maybe_sink = self.storage_state.exports.get(&id).cloned();
-                if let Some(sink_description) = maybe_sink {
+                if self.storage_state.exports.contains_key(&id) {
                     // Yank the token of the previously existing sink
                     // dataflow.
                     let maybe_token = self.storage_state.sink_tokens.remove(&id);
@@ -689,9 +759,7 @@ impl<'w> Worker<'w> {
                         self.storage_state
                             .aggregated_statistics
                             .advance_global_epoch(id);
-                        self.storage_state
-                            .async_worker
-                            .update_sink_frontiers(id, sink_description);
+                        self.storage_state.restart_with_backoff(id);
                     }
 
                     // Continue with other commands.
@@ -714,6 +782,26 @@ impl<'w> Worker<'w> {
                         "got InternalStorageCommand::SuspendAndRestart for something that is not a source or sink: {id}"
                     );
                 }
+            }
+            InternalStorageCommand::Suspend { id, epoch, reason } => {
+                // NOTE: a stale `Suspend` must not stop a newer rendering of this dataflow, because
+                // that rendering would be torn down and never restarted.
+                if self.storage_state.dataflow_epochs.get(&id) != Some(&epoch) {
+                    info!(
+                        "worker {}/{} ignoring suspend for {id} from stale epoch {epoch}",
+                        self.timely_worker.index(),
+                        self.timely_worker.peers(),
+                    );
+                    return;
+                }
+                // Nothing brings the dataflow back on its own, so this is louder than a restart.
+                warn!(
+                    "worker {}/{} suspending {id} because of: {reason}",
+                    self.timely_worker.index(),
+                    self.timely_worker.peers(),
+                );
+                self.storage_state.source_tokens.remove(&id);
+                self.storage_state.sink_tokens.remove(&id);
             }
             InternalStorageCommand::CreateIngestionDataflow {
                 id: ingestion_id,
@@ -850,8 +938,28 @@ impl<'w> Worker<'w> {
 
                     let mut sink_write_frontier = sink_write_frontier.borrow_mut();
                     sink_write_frontier.clear();
-                    sink_write_frontier.insert(mz_repr::Timestamp::minimum());
+                    // The controller holds back the sink's input based on the reported write
+                    // frontier, so a sink that is not rendered must report the empty frontier.
+                    if !sink_description.as_of.is_empty() {
+                        sink_write_frontier.insert(mz_repr::Timestamp::minimum());
+                    }
                 }
+
+                // A restart takes its as-of from the upper of the sink's shard, which is empty
+                // once the sink has written all of its input, or once it was dropped and the
+                // shard finalized. A replica that lost its controller never hears about the
+                // drop, so the as-of is the only signal here, and `persist_source` panics on an
+                // empty one.
+                if sink_description.as_of.is_empty() {
+                    info!(
+                        "worker {}/{} skipping building sink dataflow for {sink_id} \
+                        because its as-of is empty",
+                        self.timely_worker.index(),
+                        self.timely_worker.peers(),
+                    );
+                    return;
+                }
+
                 self.storage_state
                     .aggregated_statistics
                     .initialize_sink(sink_id, || {
@@ -877,6 +985,7 @@ impl<'w> Worker<'w> {
 
                     self.storage_state.sink_tokens.remove(id);
                     self.storage_state.sink_write_frontiers.remove(id);
+                    self.storage_state.dataflow_epochs.remove(id);
 
                     self.storage_state.aggregated_statistics.deinitialize(*id);
                 }
@@ -903,12 +1012,10 @@ impl<'w> Worker<'w> {
                     STORAGE_SERVER_MAINTENANCE_INTERVAL
                         .get(self.storage_state.storage_configuration.config_set());
 
-                // Apply storage's upsert spill flag to both stash flavors'
-                // mechanisms: the storage chunk spill gate (chunked flavor)
-                // and the storage-owned column pager (paged flavor). The
-                // buffer pool, the pager pool, and their budgets are the
-                // shared ones configured by compute's `apply_worker_config`
-                // (compute and storage run in the same process).
+                // Apply storage's upsert spill flag to the storage chunk spill
+                // gate. The buffer pool and its budget are the shared ones
+                // configured by compute's `apply_worker_config` (compute and
+                // storage run in the same process).
                 //
                 // The flag is replica-scoped: the storage controller merges
                 // per-replica overrides into the `UpdateConfiguration`
@@ -924,7 +1031,6 @@ impl<'w> Worker<'w> {
                         enabled, "upsert stash spill: applying gate",
                     );
                     crate::upsert::upsert_stash_spill::set_enabled(enabled);
-                    crate::upsert::upsert_stash_pager::set_enabled(enabled);
                 }
             }
             InternalStorageCommand::StatisticsUpdate { sources, sinks } => self
@@ -1120,7 +1226,12 @@ impl<'w> Worker<'w> {
                     }
                 }
                 StorageCommand::RunIngestion(ingestion) => {
-                    info!(%worker_id, ?ingestion, "reconcile: received RunIngestion command");
+                    info!(
+                        %worker_id,
+                        id = %ingestion.id,
+                        "reconcile: received RunIngestion command"
+                    );
+                    trace!(%worker_id, ?ingestion, "reconcile: received RunIngestion command");
 
                     // Ensure that ingestions are forward-rolling alter compatible.
                     let prev = running_ingestion_descriptions

@@ -34,7 +34,8 @@ T = TypeVar("T")
 say = ui.speaker("C> ")
 
 
-DEFAULT_CONFLUENT_PLATFORM_VERSION = "8.2.0"
+# renovate: datasource=docker depName=confluentinc/cp-kafka versioning=docker
+DEFAULT_CONFLUENT_PLATFORM_VERSION = "8.4.1"
 
 DEFAULT_MZ_VOLUMES = [
     "mzdata:/mzdata",
@@ -117,7 +118,6 @@ def get_minimal_system_parameters(
         "enable_load_generator_counter": "true",
         "enable_logical_compaction_window": "true",
         "enable_postgres_source_failover": "true",
-        "enable_mcp_protocol_2026_07_28": "true",
         "enable_mcp_unified": "true",
         "enable_metric_sink": "true",
         "enable_multi_worker_storage_persist_sink": "true",
@@ -175,16 +175,18 @@ def get_minimal_system_parameters(
         config["enable_columnar_lgalloc"] = "false"
     if version < MzVersion.parse_mz("v26.25.0-dev"):
         config["enable_multi_replica_sources"] = "true"
+    if version < MzVersion.parse_mz("v26.26.0-dev"):
+        config["enable_iceberg_sink"] = "true"
 
     if version >= MzVersion.parse_mz("v26.40.0-dev"):
         config["hydration_history_collection_interval"] = "60s"
 
     if version >= MzVersion.parse_mz("v26.45.0-dev"):
-        # Exercise the source persist sink's grouping of a snapshotting export's
-        # updates ahead of release to production. At least one default_timestamp_interval
-        # (1s by default). A Postgres or MySQL source's snapshot and first CDC
-        # rows become visible about this much later. The PgCdc and MySqlCdc
-        # feature benchmarks measure that delay.
+        # For sources that support concurrent snapshot and CDC, the snapshot
+        # and first CDC rows become visible about this much later. CI stays
+        # below the compiled-in default to keep that wait short in tests. At
+        # least one default_timestamp_interval (1s by default). The CDC feature
+        # benchmarks measure that delay.
         config["storage_persist_sink_description_lookahead"] = "2s"
 
     if sanitizer_enabled():
@@ -352,9 +354,9 @@ def get_variable_system_parameters(
             "enable_column_paged_batcher", "false", ["true", "false"]
         ),
         # Varied for the same reason, and because it reaches past the arrange
-        # sites: it installs the process buffer pool and enables the column pager
-        # storage's upsert stash draws from, so defaulting it on would move several
-        # subsystems' memory behavior at once.
+        # sites: it installs the process buffer pool that storage's upsert stash
+        # also draws from, so defaulting it on would move several subsystems'
+        # memory behavior at once.
         VariableSystemParameter(
             "enable_column_paged_batcher_spill", "false", ["true", "false"]
         ),
@@ -442,12 +444,6 @@ def get_variable_system_parameters(
         ),
         VariableSystemParameter(
             "enable_upsert_paged_spill",
-            "true",
-            ["true", "false"],
-        ),
-        # Only meaningful when enable_upsert_v2 is true.
-        VariableSystemParameter(
-            "enable_upsert_chunked_stash",
             "true",
             ["true", "false"],
         ),
@@ -711,6 +707,11 @@ def get_variable_system_parameters(
         VariableSystemParameter(
             "storage_statistics_interval", "2000", ["100", "1000", "10000"]
         ),
+        # Enabled so CI exercises the restart backoff, which production leaves off. A longer cap
+        # would delay recoveries past testdrive's default timeout.
+        VariableSystemParameter(
+            "storage_suspend_and_restart_max_delay", "10s", ["0s", "10s"]
+        ),
         VariableSystemParameter(
             "storage_use_continual_feedback_upsert", "true", ["true", "false"]
         ),
@@ -799,9 +800,8 @@ UNINTERESTING_SYSTEM_PARAMETERS = [
     "enable_mz_join_core",
     "linear_join_yielding",
     "column_chunk_compress_min_depth",
+    "compute_correction_v2_compress_min_depth",
     "column_paged_batcher_budget_fraction",
-    "column_paged_batcher_lz4",
-    "column_paged_batcher_swap_pageout",
     "column_paged_batcher_spill_worker_fraction",
     "column_paged_batcher_eager_backing",
     "column_paged_batcher_pool_rss_target_fraction",
@@ -988,6 +988,8 @@ UNINTERESTING_SYSTEM_PARAMETERS = [
     "kafka_sink_message_max_bytes",
     "kafka_sink_batch_size",
     "kafka_sink_batch_num_messages",
+    "kafka_source_fetch_message_max_bytes",
+    "kafka_source_receive_message_max_bytes",
     "oidc_issuer",
     "oidc_audience",
     "oidc_authentication_claim",
@@ -1113,7 +1115,7 @@ def bootstrap_cluster_replica_size() -> str:
 
 
 def cluster_replica_size_map() -> dict[str, dict[str, Any]]:
-    """scale=<n>,workers=<n>[,mem=<n>GiB][,legacy]"""
+    """scale=<n>,workers=<n>[,mem=<n>GiB][,legacy|,swap]"""
 
     def replica_size(
         scale: int,
@@ -1159,5 +1161,17 @@ def cluster_replica_size_map() -> dict[str, dict[str, Any]]:
         replica_sizes[f"scale=1,workers={workers},mem={workers}GiB"] = replica_size(
             1, workers, memory_limit=f"{workers} GiB"
         )
+
+    # The controller runs the compute memory limiter only on swap sizes, with a
+    # heap limit of `memory_limit + disk_limit`. Swap sizes get no scratch
+    # directory either, so upsert state and buffer pool extents stay in process
+    # memory, where the limiter counts them.
+    for name, size in list(replica_sizes.items()):
+        if name.startswith("scale=") and size["is_cc"]:
+            replica_sizes[f"{name},swap"] = {
+                **size,
+                "disk_limit": size["memory_limit"],
+                "swap_enabled": True,
+            }
 
     return replica_sizes

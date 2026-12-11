@@ -65,6 +65,7 @@ from typing import Any
 import launchdarkly_api
 from launchdarkly_api.api import feature_flags_api
 
+from materialize.docker import mz_image
 from materialize.mzcompose.composition import (
     Composition,
     WorkflowArgumentParser,
@@ -420,7 +421,6 @@ KNOWN_MISSING_FROM_LD: set[str] = set("""
     statement_logging_use_reproducible_rng
     storage_cluster_shutdown_grace_period
     storage_downgrade_since_during_finalization
-    storage_persist_sink_description_lookahead
     storage_record_source_sink_namespaced_errors
     storage_rocksdb_cleanup_tries
     storage_server_maintenance_interval
@@ -428,6 +428,7 @@ KNOWN_MISSING_FROM_LD: set[str] = set("""
     storage_sink_progress_search
     storage_statistics_retention_duration
     storage_suspend_and_restart_delay
+    storage_suspend_and_restart_max_delay
     storage_upsert_max_snapshot_batch_buffering
     storage_upsert_prevent_snapshot_buffering
     superuser_reserved_connections
@@ -523,7 +524,6 @@ INTENTIONAL_LD_OVERRIDES: set[str] = {
     "max_tables",
     # Cloud-only infrastructure / performance tuning.
     "cluster_topology_spread_min_domains",
-    "column_paged_batcher_lz4",
     "compute_logical_backpressure_inflight_slack",
     "enable_lgalloc",
     "enable_timely_zero_copy_lgalloc",
@@ -542,7 +542,6 @@ INTENTIONAL_LD_OVERRIDES: set[str] = {
     # while the fallthrough this check compares against keeps the old value for
     # builds that predate the default.
     "column_paged_batcher_budget_fraction",
-    "enable_upsert_chunked_stash",
     # TODO: triage. These features default *on* in the compiled-in default but
     # production cloud still serves them *off* (or vice versa). Either production
     # LaunchDarkly is stale and should be flipped, or
@@ -582,7 +581,6 @@ KNOWN_CROSS_ENV_DIVERGENCES: set[str] = set("""
     enable_new_outer_join_lowering
     enable_notices_for_index_too_wide_for_literal_constraints
     enable_refresh_every_mvs
-    enable_upsert_chunked_stash
     enable_upsert_paged_spill
     enable_variadic_left_join_lowering
     grpc_client_http2_keep_alive_timeout
@@ -598,6 +596,7 @@ KNOWN_CROSS_ENV_DIVERGENCES: set[str] = set("""
     persist_claim_compaction_min_version
     persist_claim_unclaimed_compactions
     persist_fetch_semaphore_permit_adjustment
+    persist_gc_remove_finalized_rollups
     persist_txns_data_shard_retryer_initial_backoff
     persist_validate_part_bounds_on_read
     statement_logging_max_data_credit
@@ -910,7 +909,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
     #    still relies on. `MzVersion`'s string already carries the `v` prefix.
     try:
         previous_version = get_latest_published_version()
-        previous_image = f"materialize/materialized:{previous_version}"
+        previous_image = mz_image("materialized", previous_version)
         previous = collect_synced_parameters(
             c, image=previous_image, label=f"release {previous_version}"
         )
