@@ -15,6 +15,7 @@ use std::io;
 use std::num::NonZeroU64;
 use std::sync::LazyLock;
 
+use mysql_common::packets::Tag;
 use mz_proto::{RustType, TryFromProtoError};
 use mz_repr::CatalogItemId;
 use mz_repr::GlobalId;
@@ -380,8 +381,7 @@ impl SourceTimestamp for GtidPartition {
 /// A tag numbers its transactions independently of the untagged GTIDs of the same source, so it
 /// needs its own partition. Untagged GTIDs are keyed by `uuid` itself, which keeps the remap
 /// bindings of existing sources valid. A tagged GTID is keyed by a v5 UUID derived from `uuid`
-/// and `tag`. That key cannot be inverted, so code that needs `(uuid, tag)` back recovers it from
-/// the server's @@gtid_executed.
+/// and `tag`. That key cannot be inverted, see [`tagged_partition_keys`].
 pub fn gtid_partition_key(uuid: Uuid, tag: Option<&str>) -> Uuid {
     match tag {
         None => uuid,
@@ -390,149 +390,186 @@ pub fn gtid_partition_key(uuid: Uuid, tag: Option<&str>) -> Uuid {
 }
 
 /// The transactions of one `(uuid, tag)` pair in a GTID set.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GtidSetEntry {
+#[derive(Debug, PartialEq, Eq)]
+pub struct GtidSetEntry<'a> {
     pub uuid: Uuid,
-    /// The GTID tag, lowercased.
-    pub tag: Option<String>,
-    /// Inclusive `(start, end)` transaction id intervals.
-    pub intervals: Vec<(u64, u64)>,
+    pub tag: Option<&'a str>,
+    /// The unparsed transaction id intervals, such as `1-5`.
+    pub intervals: Vec<&'a str>,
 }
 
-impl GtidSetEntry {
-    pub fn partition_key(&self) -> Uuid {
-        gtid_partition_key(self.uuid, self.tag.as_deref())
-    }
-}
-
-fn invalid_gtid(msg: String) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg)
-}
-
-/// Parses a GTID Set string received from a MySQL server (e.g. from @@gtid_purged or
-/// @@gtid_executed), such as `3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5:mytag:1-3`.
-pub fn parse_gtid_set(gtid_set_str: &str) -> Result<Vec<GtidSetEntry>, io::Error> {
+/// Splits a GTID Set string received from a MySQL server into its `(uuid, tag)` entries, e.g.
+/// `3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5:mytag:1-3` into an untagged and a tagged entry.
+pub fn split_gtid_set(gtid_set_str: &str) -> Result<Vec<GtidSetEntry<'_>>, io::Error> {
     let mut entries = Vec::new();
-    let mut prev_uuid = None;
-    for gtid_str in gtid_set_str.split(',') {
-        let gtid_str = gtid_str.trim();
+    for gtid_str in gtid_set_str.split(',').map(str::trim) {
         if gtid_str.is_empty() {
             continue;
         };
-        let (uuid_str, rest) = gtid_str
-            .split_once(':')
-            .ok_or_else(|| invalid_gtid(format!("invalid gtid: {}", gtid_str)))?;
-        let uuid = Uuid::parse_str(uuid_str)
-            .map_err(|e| invalid_gtid(format!("invalid uuid in gtid: {}: {}", uuid_str, e)))?;
-        // From the MySQL docs:
-        // "When GTID sets are returned from server variables, UUIDs are in alphabetical order,
-        // and numeric intervals are merged and in ascending order."
-        if prev_uuid.is_some_and(|prev| prev >= uuid) {
-            return Err(invalid_gtid(format!(
-                "gtid set not presented in alphabetical uuid order: {}",
-                gtid_set_str
-            )));
-        }
-        prev_uuid = Some(uuid);
+        let (uuid, rest) = gtid_str.split_once(':').ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid gtid: {}", gtid_str),
+            )
+        })?;
 
-        // The intervals before the first tag are untagged, and each tag applies to the intervals
-        // that follow it.
-        let mut tag: Option<String> = None;
-        let mut intervals = Vec::new();
-        let mut push = |tag: &Option<String>, intervals: Vec<(u64, u64)>| {
-            if !intervals.is_empty() {
-                entries.push(GtidSetEntry {
-                    uuid,
-                    tag: tag.clone(),
-                    intervals,
-                });
-                Ok(())
-            } else if let Some(tag) = tag {
-                Err(invalid_gtid(format!(
-                    "gtid tag without intervals: {}: {}",
-                    tag, gtid_str
-                )))
-            } else {
-                Ok(())
-            }
-        };
+        let uuid = Uuid::parse_str(uuid).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid uuid in gtid: {}: {}", uuid, e),
+            )
+        })?;
+
+        // Intervals start with a digit and tags never do. A tag applies to the intervals that
+        // follow it.
+        let mut groups = vec![(None, vec![])];
         for part in rest.split(':') {
             if part.starts_with(|c: char| c.is_ascii_digit()) {
-                intervals.push(parse_gtid_interval(part)?);
+                groups.last_mut().expect("non-empty").1.push(part);
             } else {
-                push(&tag, std::mem::take(&mut intervals))?;
-                tag = Some(part.to_ascii_lowercase());
+                groups.push((Some(part), vec![]));
             }
         }
-        push(&tag, intervals)?;
+        for (tag, intervals) in groups {
+            match (tag, intervals.is_empty()) {
+                // The source only has tagged transactions.
+                (None, true) => {}
+                (Some(tag), true) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("gtid tag {} without intervals: {}", tag, gtid_str),
+                    ));
+                }
+                (tag, false) => entries.push(GtidSetEntry {
+                    uuid,
+                    tag,
+                    intervals,
+                }),
+            }
+        }
     }
     Ok(entries)
 }
 
-/// Parses a GTID interval such as `1-5` or `7` into inclusive `(start, end)`.
-fn parse_gtid_interval(interval_str: &str) -> Result<(u64, u64), io::Error> {
-    let mut vals_iter = interval_str.split('-').map(str::parse::<u64>);
-    let start = vals_iter
-        .next()
-        .ok_or_else(|| invalid_gtid(format!("couldn't parse int: {}", interval_str)))?
-        .map_err(|e| invalid_gtid(format!("couldn't parse int: {}: {}", interval_str, e)))?;
-    match vals_iter.next() {
-        Some(Ok(end)) => Ok((start, end)),
-        None => Ok((start, start)),
-        _ => Err(invalid_gtid(format!(
-            "invalid gtid interval: {}",
-            interval_str
-        ))),
+/// Maps the partition key (see [`gtid_partition_key`]) of each tagged entry in a GTID Set back
+/// to its source UUID and tag.
+pub fn tagged_partition_keys(
+    gtid_set_str: &str,
+) -> Result<BTreeMap<Uuid, (Uuid, Tag<'static>)>, io::Error> {
+    let mut keys = BTreeMap::new();
+    for entry in split_gtid_set(gtid_set_str)? {
+        if let Some(tag) = entry.tag {
+            let key = gtid_partition_key(entry.uuid, Some(tag));
+            let tag = Tag::new(tag.to_owned()).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid gtid tag {}: {:?}", tag, e),
+                )
+            })?;
+            keys.insert(key, (entry.uuid, tag));
+        }
     }
+    Ok(keys)
 }
 
 /// Parses a GTID Set string received from a MySQL server (e.g. from @@gtid_purged or @@gtid_executed).
 ///
 /// Returns the frontier of all future GTIDs that are not contained in the provided GTID set.
 ///
-/// This includes singlular partitions that represent each `(uuid, tag)` pair seen in the GTID Set
-/// (keyed by [`gtid_partition_key`]), and range partitions that represent the missing UUIDs
+/// This includes singlular partitions that represent each `(uuid, tag)` pair seen in the GTID
+/// Set, keyed by [`gtid_partition_key`], and range partitions that represent the missing UUIDs
 /// between the singular partitions, which are each set to GtidState::Absent.
 pub fn gtid_set_frontier(gtid_set_str: &str) -> Result<Antichain<GtidPartition>, io::Error> {
+    // Tagged partition keys don't follow the order of the GTID Set, so sort the keys first.
     let mut ends = BTreeMap::new();
-    for entry in parse_gtid_set(gtid_set_str)? {
-        // For our purposes, we need to ensure that all intervals are consecutive which means
-        // there should be at most one interval per (uuid, tag).
+    let mut prev = None;
+    for entry in split_gtid_set(gtid_set_str)? {
+        // From the MySQL docs:
+        // "When GTID sets are returned from server variables, UUIDs are in alphabetical order,
+        // and numeric intervals are merged and in ascending order."
+        // For our purposes, we need to ensure that all intervals are consecutive which means there
+        // should be at most one interval per GTID.
         // TODO: should this same restriction be done when parsing a @@GTID_PURGED value? In that
         // case the intervals might not be guaranteed to be consecutive, depending on how purging
         // is implemented?
-        let [(_, end)] = entry.intervals[..] else {
-            return Err(invalid_gtid(format!(
-                "gtid with non-consecutive intervals found! {}",
-                gtid_set_str
-            )));
-        };
-        if ends.insert(entry.partition_key(), end).is_some() {
-            return Err(invalid_gtid(format!(
-                "gtid set contains {} twice: {}",
-                entry.partition_key(),
-                gtid_set_str
-            )));
+        // Within a UUID, the untagged entry comes first and tags are in alphabetical order.
+        if prev >= Some((entry.uuid, entry.tag)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "gtid set not presented in alphabetical uuid order: {}",
+                    gtid_set_str
+                ),
+            ));
         }
+        prev = Some((entry.uuid, entry.tag));
+        let end = match entry.intervals[..] {
+            [interval_str] => {
+                let mut vals_iter = interval_str.split('-').map(str::parse::<u64>);
+                let start = vals_iter
+                    .next()
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("couldn't parse int: {}", interval_str),
+                        )
+                    })?
+                    .map_err(|e| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("couldn't parse int: {}: {}", interval_str, e),
+                        )
+                    })?;
+                match vals_iter.next() {
+                    Some(Ok(end)) => end,
+                    None => start,
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid gtid interval: {}", interval_str),
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "gtid with non-consecutive intervals found! {}",
+                        gtid_set_str
+                    ),
+                ));
+            }
+        };
+        ends.insert(gtid_partition_key(entry.uuid, entry.tag), end);
     }
 
     let mut partitions = Antichain::new();
     let mut gap_lower = Some(Uuid::nil());
-    for (key, end) in ends {
+    for (uuid, end) in ends {
         // Create a partition representing all the UUIDs in the gap between the previous one and this one
-        if let (Some(gap_lower), Some(gap_upper)) = (gap_lower, key.backward_checked(1)) {
+        if let Some(gap_upper) = uuid.backward_checked(1) {
+            let gap_lower = gap_lower.expect("uuids are in alphabetical order");
             if gap_upper >= gap_lower {
                 partitions.insert(GtidPartition::new_range(
                     gap_lower,
                     gap_upper,
                     GtidState::Absent,
                 ));
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "gtid set not presented in alphabetical uuid order: {}",
+                        gtid_set_str
+                    ),
+                ));
             }
         }
-        gap_lower = key.forward_checked(1);
+        gap_lower = uuid.forward_checked(1);
         // Insert a partition representing the 'next' GTID that might be seen from this source
         partitions.insert(GtidPartition::new_singleton(
-            key,
+            uuid,
             GtidState::Active(NonZeroU64::new(end + 1).unwrap()),
         ));
     }
@@ -633,31 +670,32 @@ mod tests {
     }
 
     #[mz_ore::test]
-    fn test_gtid_set_frontier_tagged() {
+    fn test_split_gtid_set_tagged() {
         let uuid = Uuid::parse_str("3E11FA47-71CA-11E1-9E33-C80AA9429562").unwrap();
-        let gtid_set_str = "3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5:Domain_1:1-3:other:7";
-        let entries = parse_gtid_set(gtid_set_str).unwrap();
+        let entry = |tag, intervals| GtidSetEntry {
+            uuid,
+            tag,
+            intervals,
+        };
         assert_eq!(
-            entries,
+            split_gtid_set("3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5:a:1-3:5:b:7").unwrap(),
             vec![
-                GtidSetEntry {
-                    uuid,
-                    tag: None,
-                    intervals: vec![(1, 5)],
-                },
-                GtidSetEntry {
-                    uuid,
-                    tag: Some("domain_1".into()),
-                    intervals: vec![(1, 3)],
-                },
-                GtidSetEntry {
-                    uuid,
-                    tag: Some("other".into()),
-                    intervals: vec![(7, 7)],
-                },
+                entry(None, vec!["1-5"]),
+                entry(Some("a"), vec!["1-3", "5"]),
+                entry(Some("b"), vec!["7"]),
             ]
         );
+        assert_eq!(
+            split_gtid_set("3E11FA47-71CA-11E1-9E33-C80AA9429562:a:1").unwrap(),
+            vec![entry(Some("a"), vec!["1"])]
+        );
+        assert_err!(split_gtid_set("3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5:a"));
+    }
 
+    #[mz_ore::test]
+    fn test_gtid_set_frontier_tagged() {
+        let uuid = Uuid::parse_str("3E11FA47-71CA-11E1-9E33-C80AA9429562").unwrap();
+        let gtid_set_str = "3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5:a:1-3:b:7";
         let result = gtid_set_frontier(gtid_set_str).unwrap();
         let active: BTreeMap<_, _> = result
             .iter()
@@ -670,44 +708,35 @@ mod tests {
             active,
             BTreeMap::from([
                 (uuid, 6),
-                (gtid_partition_key(uuid, Some("domain_1")), 4),
-                (gtid_partition_key(uuid, Some("other")), 8),
+                (gtid_partition_key(uuid, Some("a")), 4),
+                (gtid_partition_key(uuid, Some("b")), 8),
             ])
         );
-        // The remaining partitions cover the rest of the UUID space without overlap.
+        // Three singletons and the four gaps around them.
         assert_eq!(result.len(), 7);
-    }
 
-    #[mz_ore::test]
-    fn test_gtid_set_frontier_tagged_only() {
-        let uuid = Uuid::parse_str("3E11FA47-71CA-11E1-9E33-C80AA9429562").unwrap();
-        let result = gtid_set_frontier("3E11FA47-71CA-11E1-9E33-C80AA9429562:t:1-3").unwrap();
-        assert!(
-            result
-                .iter()
-                .all(|part| part.interval().singleton() != Some(&uuid))
-        );
-        assert!(
-            result
-                .iter()
-                .any(|part| part.interval().singleton()
-                    == Some(&gtid_partition_key(uuid, Some("t"))))
-        );
-    }
-
-    #[mz_ore::test]
-    fn test_gtid_set_frontier_tagged_invalid() {
-        // Tag without intervals.
-        assert_err!(gtid_set_frontier(
-            "3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5:mytag"
-        ));
         // Non-consecutive intervals within a tag.
-        let gtid_set_str = "3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5:mytag:1-3:5-6";
-        assert_err!(gtid_set_frontier(gtid_set_str));
+        assert_err!(gtid_set_frontier(
+            "3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5:a:1-3:5-6"
+        ));
+    }
+
+    #[mz_ore::test]
+    fn test_tagged_partition_keys() {
+        let uuid = Uuid::parse_str("3E11FA47-71CA-11E1-9E33-C80AA9429562").unwrap();
+        // Non-consecutive intervals are fine here, only the tags matter.
+        let keys =
+            tagged_partition_keys("3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5:7:a:1-3:5").unwrap();
         assert_eq!(
-            parse_gtid_set(gtid_set_str).unwrap()[1].intervals,
-            vec![(1, 3), (5, 6)]
+            keys,
+            BTreeMap::from([(
+                gtid_partition_key(uuid, Some("a")),
+                (uuid, Tag::new("a").unwrap())
+            )])
         );
+        assert_err!(tagged_partition_keys(
+            "3E11FA47-71CA-11E1-9E33-C80AA9429562:Bad:1"
+        ));
     }
 
     #[mz_ore::test]

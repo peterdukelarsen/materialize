@@ -49,7 +49,6 @@ use futures::{FutureExt, StreamExt};
 use itertools::Itertools;
 use mysql_async::prelude::Queryable;
 use mysql_async::{BinlogStream, BinlogStreamRequest, GnoInterval, Sid};
-use mysql_common::packets::Tag;
 use mz_ore::future::InTask;
 use mz_ssh_util::tunnel_manager::ManagedSshTunnelHandle;
 use timely::PartialOrder;
@@ -71,7 +70,7 @@ use mz_storage_types::dyncfgs::STORAGE_PERSIST_SINK_DESCRIPTION_LOOKAHEAD;
 use mz_storage_types::errors::DataflowError;
 use mz_storage_types::sources::MySqlSourceConnection;
 use mz_storage_types::sources::mysql::{
-    GtidPartition, GtidState, gtid_partition_key, gtid_set_frontier, parse_gtid_set,
+    GtidPartition, GtidState, gtid_partition_key, gtid_set_frontier, tagged_partition_keys,
 };
 use mz_timely_util::builder_async::{
     Event as AsyncEvent, OperatorBuilder as AsyncOperatorBuilder, PressOnDropButton,
@@ -537,45 +536,29 @@ async fn raw_stream(
     // https://dev.mysql.com/doc/refman/8.0/en/replication-options-gtids.html#sysvar_gtid_executed
     // https://dev.mysql.com/doc/dev/mysql-server/latest/classGtid__set.html#ab46da5ceeae0198b90f209b0a8be2a24
     //
-    // Tagged GTIDs are keyed by a derived UUID (see `gtid_partition_key`), so we recover their
-    // source UUID and tag from @@gtid_executed, which contains every GTID we have replicated.
+    // Tagged GTIDs are keyed by a derived UUID, which we map back to its source UUID and tag
+    // using @@gtid_executed. That set contains every GTID we have replicated.
     let executed_gtid_set = query_sys_var(&mut conn, "global.gtid_executed").await?;
-    let executed_gtids = match parse_gtid_set(&executed_gtid_set) {
-        Ok(entries) => entries,
+    let tagged_keys = match tagged_partition_keys(&executed_gtid_set) {
+        Ok(keys) => keys,
         Err(err) => return Ok(Err(DefiniteError::UnsupportedGtidState(err.to_string()))),
     };
-    let mut tagged_keys = BTreeMap::new();
-    for entry in executed_gtids {
-        if let Some(tag) = &entry.tag {
-            let tag = match Tag::new(tag.clone()) {
-                Ok(tag) => tag,
-                Err(err) => {
-                    return Ok(Err(DefiniteError::UnsupportedGtidState(format!(
-                        "invalid gtid tag {tag}: {err:?}"
-                    ))));
-                }
-            };
-            tagged_keys.insert(entry.partition_key(), (entry.uuid, tag));
-        }
-    }
     let seen_gtids = resume_upper
         .iter()
         .flat_map(|partition| match partition.timestamp() {
             GtidState::Absent => None,
             GtidState::Active(frontier_time) => {
-                let part_key = partition
+                let part_uuid = partition
                     .interval()
                     .singleton()
                     .expect("Non-absent paritions will be singletons");
+                let sid = match tagged_keys.get(part_uuid) {
+                    Some((uuid, tag)) => Sid::new(*uuid.as_bytes()).with_tag(tag.clone()),
+                    None => Sid::new(*part_uuid.as_bytes()),
+                };
                 // NOTE: Since we enforce replica_preserve_commit_order=ON we can start the interval at 1
                 // since we know that all transactions with a lower transaction id were monotonic
-                let interval = GnoInterval::new(1, frontier_time.get());
-                Some(match tagged_keys.get(part_key) {
-                    Some((uuid, tag)) => Sid::new(*uuid.as_bytes())
-                        .with_tag(tag.clone())
-                        .with_interval(interval),
-                    None => Sid::new(*part_key.as_bytes()).with_interval(interval),
-                })
+                Some(sid.with_interval(GnoInterval::new(1, frontier_time.get())))
             }
         })
         .collect::<Vec<_>>();
